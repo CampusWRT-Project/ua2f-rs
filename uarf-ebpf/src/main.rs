@@ -25,8 +25,8 @@ const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
-const BUF_CAP: usize = 1024;
-const MAX_LOAD: usize = 512;
+const BUF_CAP: usize = 256;
+const MAX_LOAD: usize = 128;
 
 #[repr(C, align(4))]
 #[derive(Clone, Copy)]
@@ -135,8 +135,8 @@ fn rewrite_tcp_syn_opts(
     if pcfg.tcp_init_window > 0 {
         let new_win_be = pcfg.tcp_init_window.to_be();
         let old_win_be = u16::from_ne_bytes([
-            pkt_at(&sc.pkt, (l4_off + 14) & 0x1ff),
-            pkt_at(&sc.pkt, (l4_off + 15) & 0x1ff),
+            pkt_at(&sc.pkt, (l4_off + 14) & 0x7f),
+            pkt_at(&sc.pkt, (l4_off + 15) & 0x7f),
         ]);
         if old_win_be != new_win_be {
             let stored = unsafe {
@@ -167,8 +167,8 @@ fn rewrite_tcp_syn_opts(
         }
     }
     if pcfg.clear_ecn != 0 {
-        let doff_byte = pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff);
-        let cur_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x1ff);
+        let doff_byte = pkt_at(&sc.pkt, (l4_off + 12) & 0x7f);
+        let cur_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x7f);
         if (cur_flags & 0xc0) != 0 {
             let new_flags = cur_flags & !0xc0;
             let old_word_be = u16::from_ne_bytes([doff_byte, cur_flags]);
@@ -382,26 +382,26 @@ fn handle_ipv6(
     while ext_steps < 4 {
         let next_hdr = (read_u32(&sc.flags) & 0xff) as u8;
         if next_hdr == 0 || next_hdr == 43 || next_hdr == 60 {
-            let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+            let l4_off = (read_u32(&sc.pad) as usize) & 0x7f;
             if l4_off + 2 > load_len {
                 return TC_ACT_OK;
             }
-            let ext_len = ((pkt_at(&sc.pkt, (l4_off + 1) & 0x1ff) as usize) + 1) * 8;
+            let ext_len = ((pkt_at(&sc.pkt, (l4_off + 1) & 0x7f) as usize) + 1) * 8;
             let next_off = l4_off + ext_len;
             if next_off >= load_len {
                 return TC_ACT_OK;
             }
-            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x1ff) as u32);
-            write_u32(&mut sc.pad, (next_off & 0x1ff) as u32);
+            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x7f) as u32);
+            write_u32(&mut sc.pad, (next_off & 0x7f) as u32);
             ext_steps += 1;
         } else if next_hdr == 44 {
-            let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+            let l4_off = (read_u32(&sc.pad) as usize) & 0x7f;
             if l4_off + 8 > load_len {
                 return TC_ACT_OK;
             }
             let frag_off = u16::from_be_bytes([
-                pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-                pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+                pkt_at(&sc.pkt, (l4_off + 2) & 0x7f),
+                pkt_at(&sc.pkt, (l4_off + 3) & 0x7f),
             ]) & 0xfff8;
             if frag_off != 0 {
                 // Non-initial fragment: no L4 header to inspect.
@@ -411,20 +411,20 @@ fn handle_ipv6(
             if next_off >= load_len {
                 return TC_ACT_OK;
             }
-            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x1ff) as u32);
-            write_u32(&mut sc.pad, (next_off & 0x1ff) as u32);
+            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x7f) as u32);
+            write_u32(&mut sc.pad, (next_off & 0x7f) as u32);
             ext_steps += 1;
         } else {
             break;
         }
     }
     let next_hdr = (read_u32(&sc.flags) & 0xff) as u8;
-    let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+    let l4_off = (read_u32(&sc.pad) as usize) & 0x7f;
 
     if pcfg.block_quic != 0 && next_hdr == IPPROTO_UDP && l4_off + 8 <= load_len {
         let dport = u16::from_be_bytes([
-            pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-            pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+            pkt_at(&sc.pkt, (l4_off + 2) & 0x7f),
+            pkt_at(&sc.pkt, (l4_off + 3) & 0x7f),
         ]);
         if dport == 443 {
             if let Some(stats) = STATS.get_ptr_mut(0) {
@@ -436,12 +436,12 @@ fn handle_ipv6(
 
     if next_hdr == IPPROTO_TCP && l4_off + 20 <= load_len {
         let tcp_doff =
-            (((pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff) >> 4) as usize) * 4) & 0x3c;
+            (((pkt_at(&sc.pkt, (l4_off + 12) & 0x7f) >> 4) as usize) * 4) & 0x3c;
         if tcp_doff >= 20 {
-            let tcp_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x1ff);
+            let tcp_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x7f);
             let dport = u16::from_be_bytes([
-                pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-                pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+                pkt_at(&sc.pkt, (l4_off + 2) & 0x7f),
+                pkt_at(&sc.pkt, (l4_off + 3) & 0x7f),
             ]);
             if (tcp_flags & 0x12) == 0x02 && dport != 22 {
                 rewrite_tcp_syn_opts(skb, sc, pcfg, l4_off, load_len);
@@ -491,7 +491,7 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         }
         MAX_LOAD
     } else {
-        let bounded = (skb_len as u32) & 0x1ff;
+        let bounded = (skb_len as u32) & 0x7f;
         if bounded < (ETH_HDR_LEN + 28) as u32 {
             return Ok(TC_ACT_OK);
         }
