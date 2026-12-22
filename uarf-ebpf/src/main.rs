@@ -51,12 +51,8 @@ static SCRATCH: PerCpuArray<ScratchState> = PerCpuArray::with_max_entries(1, 0);
 #[map]
 static STATS: PerCpuArray<Stats> = PerCpuArray::with_max_entries(1, 0);
 
-#[inline(never)]
-fn is_intranet_ipv4(buf: &[u8; BUF_CAP]) -> bool {
-    let b0 = pkt_at(buf, ETH_HDR_LEN + 16);
-    let b1 = pkt_at(buf, ETH_HDR_LEN + 17);
-    // Ranges are folded into masks; the function boundary keeps these exits
-    // out of the classifier's state space (the caller only sees one bool).
+#[inline(always)]
+fn is_intranet_v4_pair(b0: u8, b1: u8) -> bool {
     if b0 == 10 || b0 == 127 || b0 == 0 || b0 >= 224 {
         return true;
     }
@@ -73,6 +69,11 @@ fn is_intranet_ipv4(buf: &[u8; BUF_CAP]) -> bool {
         return true;
     }
     b0 == 198 && (b1 == 18 || b1 == 19)
+}
+
+#[inline(never)]
+fn is_intranet_ipv4(buf: &[u8; BUF_CAP]) -> bool {
+    is_intranet_v4_pair(pkt_at(buf, ETH_HDR_LEN + 16), pkt_at(buf, ETH_HDR_LEN + 17))
 }
 
 #[inline(always)]
@@ -460,11 +461,222 @@ pub fn uarf_tc_fastpath(ctx: TcContext) -> i32 {
     }
 }
 
+/// Zero-copy direct packet access fast path for linear standard IPv4 (`ver_ihl == 0x45`) skbs.
+/// Reads all header fields into registers before any helper write, eliminating `SCRATCH` map
+/// lookup and `bpf_skb_load_bytes` 128B memcpy on 99.9% of IPv4 packets.
+/// Returns `Some(action)` when handled directly, or `None` to fall back to the generic `SCRATCH` path.
+#[inline(always)]
+fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32> {
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+    if data + 54 > data_end {
+        return None;
+    }
+    let ptr = data as *const u8;
+    let eth_proto = unsafe { u16::from_be_bytes([*ptr.add(12), *ptr.add(13)]) };
+    if eth_proto != ETH_P_IP {
+        if eth_proto == ETH_P_IPV6 {
+            return None;
+        }
+        return Some(TC_ACT_OK);
+    }
+
+    let ver_ihl = unsafe { *ptr.add(ETH_HDR_LEN) };
+    if ver_ihl != 0x45 {
+        return None;
+    }
+
+    // Load all header scalars BEFORE any bpf_skb_store_bytes (which invalidates packet pointers)
+    let cur_tos = unsafe { *ptr.add(ETH_HDR_LEN + 1) };
+    let ip_tot_len = unsafe {
+        u16::from_be_bytes([*ptr.add(ETH_HDR_LEN + 2), *ptr.add(ETH_HDR_LEN + 3)]) as usize
+    };
+    let old_id_be =
+        unsafe { u16::from_ne_bytes([*ptr.add(ETH_HDR_LEN + 4), *ptr.add(ETH_HDR_LEN + 5)]) };
+    let frag_flags =
+        unsafe { u16::from_be_bytes([*ptr.add(ETH_HDR_LEN + 6), *ptr.add(ETH_HDR_LEN + 7)]) };
+    let cur_ttl = unsafe { *ptr.add(ETH_HDR_LEN + 8) };
+    let proto = unsafe { *ptr.add(ETH_HDR_LEN + 9) };
+    let dst0 = unsafe { *ptr.add(ETH_HDR_LEN + 16) };
+    let dst1 = unsafe { *ptr.add(ETH_HDR_LEN + 17) };
+    let dst2 = unsafe { *ptr.add(ETH_HDR_LEN + 18) };
+    let dst3 = unsafe { *ptr.add(ETH_HDR_LEN + 19) };
+    let dport = unsafe { u16::from_be_bytes([*ptr.add(36), *ptr.add(37)]) };
+    let doff_byte = unsafe { *ptr.add(46) };
+    let tcp_flags = unsafe { *ptr.add(47) };
+    let old_win_be = unsafe { u16::from_ne_bytes([*ptr.add(48), *ptr.add(49)]) };
+
+    if (dst0 & 0xf0) == 0xe0 || (dst0 == 255 && dst1 == 255 && dst2 == 255 && dst3 == 255) {
+        return Some(TC_ACT_OK);
+    }
+    if pcfg.bypass_intranet != 0 && is_intranet_v4_pair(dst0, dst1) {
+        return Some(TC_ACT_OK);
+    }
+
+    let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
+    if proto == IPPROTO_UDP && !is_non_initial_frag && pcfg.block_quic != 0 && dport == 443 {
+        if let Some(stats) = STATS.get_ptr_mut(0) {
+            unsafe { (*stats).quic_blocked += 1 };
+        }
+        return Some(TC_ACT_SHOT);
+    }
+
+    // Fall back to SCRATCH path only for rare desync-reorder flows matching configured desync ports
+    if proto == IPPROTO_TCP
+        && !is_non_initial_frag
+        && pcfg.desync_reorder != 0
+        && pcfg.port_matches_desync(dport)
+    {
+        return None;
+    }
+
+    let skb = ctx.skb.skb;
+    // RFC 6864 IPID zeroing (DF=1, MF=0, off=0)
+    if pcfg.ipid_zero != 0 && (frag_flags & 0x7fff) == 0x4000 && old_id_be != 0 {
+        let new_id: u16 = 0;
+        let stored = unsafe {
+            bpf_skb_store_bytes(
+                skb,
+                (ETH_HDR_LEN + 4) as u32,
+                &new_id as *const u16 as *const _,
+                2,
+                0,
+            )
+        };
+        if stored == 0 {
+            if unsafe {
+                bpf_l3_csum_replace(skb, (ETH_HDR_LEN + 10) as u32, old_id_be as u64, 0, 2)
+            } == 0
+            {
+                if let Some(stats) = STATS.get_ptr_mut(0) {
+                    unsafe { (*stats).ipid_zeroed += 1 };
+                }
+            }
+        }
+    }
+    if pcfg.clear_ecn != 0 && (cur_tos & 0x03) != 0 {
+        let new_tos = cur_tos & !0x03;
+        let old_w = u16::from_ne_bytes([ver_ihl, cur_tos]);
+        let new_w = u16::from_ne_bytes([ver_ihl, new_tos]);
+        if unsafe {
+            bpf_skb_store_bytes(
+                skb,
+                (ETH_HDR_LEN + 1) as u32,
+                &new_tos as *const u8 as *const _,
+                1,
+                0,
+            )
+        } == 0
+        {
+            let _ = unsafe {
+                bpf_l3_csum_replace(skb, (ETH_HDR_LEN + 10) as u32, old_w as u64, new_w as u64, 2)
+            };
+        }
+    }
+    if pcfg.ttl > 0 {
+        let wire_ttl = if pcfg.is_ingress != 0 {
+            pcfg.ttl.saturating_add(1)
+        } else {
+            pcfg.ttl
+        };
+        if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
+            let old_w = u16::from_ne_bytes([cur_ttl, proto]);
+            let new_w = u16::from_ne_bytes([wire_ttl, proto]);
+            if unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 8) as u32,
+                    &wire_ttl as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            } == 0
+            {
+                if unsafe {
+                    bpf_l3_csum_replace(
+                        skb,
+                        (ETH_HDR_LEN + 10) as u32,
+                        old_w as u64,
+                        new_w as u64,
+                        2,
+                    )
+                } == 0
+                {
+                    if let Some(stats) = STATS.get_ptr_mut(0) {
+                        unsafe { (*stats).ttl_rewritten += 1 };
+                    }
+                }
+            }
+        }
+    }
+
+    if is_non_initial_frag || proto != IPPROTO_TCP {
+        return Some(TC_ACT_OK);
+    }
+
+    let tcp_doff = (((doff_byte >> 4) as usize) * 4) & 0x3c;
+    if tcp_doff < 20 {
+        return Some(TC_ACT_OK);
+    }
+
+    if let Some(stats) = STATS.get_ptr_mut(0) {
+        unsafe { (*stats).packets_seen += 1 };
+    }
+
+    // TCP SYN && !ACK: rewrite initial window and clear TCP ECN flags directly
+    if (tcp_flags & 0x12) == 0x02 && dport != 22 {
+        if pcfg.tcp_init_window > 0 {
+            let new_win_be = pcfg.tcp_init_window.to_be();
+            if old_win_be != new_win_be {
+                if unsafe {
+                    bpf_skb_store_bytes(skb, 48, &new_win_be as *const u16 as *const _, 2, 0)
+                } == 0
+                    && unsafe {
+                        bpf_l4_csum_replace(skb, 50, old_win_be as u64, new_win_be as u64, 2)
+                    } == 0
+                {
+                    if let Some(stats) = STATS.get_ptr_mut(0) {
+                        unsafe { (*stats).tcp_win_rewritten += 1 };
+                    }
+                }
+            }
+        }
+        if pcfg.clear_ecn != 0 && (tcp_flags & 0xc0) != 0 {
+            let new_flags = tcp_flags & !0xc0;
+            let old_w = u16::from_ne_bytes([doff_byte, tcp_flags]);
+            let new_w = u16::from_ne_bytes([doff_byte, new_flags]);
+            if unsafe {
+                bpf_skb_store_bytes(skb, 47, &new_flags as *const u8 as *const _, 1, 0)
+            } == 0
+            {
+                let _ = unsafe {
+                    bpf_l4_csum_replace(skb, 50, old_w as u64, new_w as u64, 2)
+                };
+            }
+        }
+        return Some(TC_ACT_OK);
+    }
+
+    // Empty TCP segment (pure ACK / window update, no FIN/RST): bypass NFQUEUE
+    if ip_tot_len > 0 && ip_tot_len <= 20 + tcp_doff && (tcp_flags & 0x05) == 0 {
+        unsafe {
+            let cur_mark = (*skb).mark;
+            (*skb).mark = (cur_mark & !UARF_RESERVED_MARK_MASK) | EBPF_SKB_MARK_BYPASS_EMPTY;
+        }
+    }
+    Some(TC_ACT_OK)
+}
+
 #[inline(always)]
 fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     let low_mark = unsafe { (*ctx.skb.skb).mark } & UARF_RESERVED_MARK_MASK;
     if low_mark == DESYNC_INJECT_SO_MARK || low_mark == DESYNC_REORDER_SO_MARK {
         return Ok(TC_ACT_OK);
+    }
+
+    let pcfg = PKT_CONFIG.get_ptr(0).map(|p| unsafe { *p }).unwrap_or_default();
+    if let Some(act) = try_direct_ipv4_fastpath(ctx, &pcfg) {
+        return Ok(act);
     }
 
     let skb_len = ctx.len() as usize;
@@ -509,7 +721,6 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         bounded as usize
     };
 
-    let pcfg = PKT_CONFIG.get_ptr(0).map(|p| unsafe { *p }).unwrap_or_default();
     let eth_proto = u16::from_be_bytes([pkt_at(&sc.pkt, 12), pkt_at(&sc.pkt, 13)]);
 
     if eth_proto == ETH_P_IPV6 {
