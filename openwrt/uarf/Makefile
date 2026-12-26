@@ -9,7 +9,12 @@ PKG_RELEASE:=3
 PKG_MAINTAINER:=NeolnaX
 PKG_LICENSE:=MIT
 
-PKG_BUILD_DEPENDS:=rust/host
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  RUST_PKG_MK:=$(INCLUDE_DIR)/rust-package.mk
+else
+  PKG_BUILD_DEPENDS:=rust/host
+  RUST_PKG_MK:=$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+endif
 PKG_BUILD_PARALLEL:=1
 
 # Keep eBPF ELF relocatable symbols/maps intact for Aya loader; strip uarf-core via Cargo.
@@ -19,7 +24,12 @@ STRIP:=:
 UARF_SRC_DIR:=$(abspath $(CURDIR)/../..)
 
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(RUST_PKG_MK)
+
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  # Local workspace source (no pre-generated vendor tarball): allow Cargo crate fetch
+  CARGO_PKG_ARGS:=$(if $(filter 1,$(strip $(RUST_PKG_LOCKED))),--locked)
+endif
 
 CARGO_PKG_CONFIG_VARS += CARGO_PROFILE_RELEASE_STRIP=symbols
 
@@ -38,7 +48,7 @@ define Package/uarf
   SUBMENU:=Routing and Redirection
   TITLE:=High-performance Rust User-Agent rewriter (eBPF + Flowtable)
   URL:=https://github.com/NeolnaX/ua2f-rs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +kmod-nft-queue +kmod-nf-conntrack-netlink +kmod-nft-offload +kmod-sched-core +kmod-sched-bpf
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-nft-queue +kmod-nf-conntrack-netlink +kmod-nft-offload +kmod-sched-core +kmod-sched-bpf
 endef
 
 define Package/uarf/description
