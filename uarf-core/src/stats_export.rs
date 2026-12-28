@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_UA_SAMPLES: usize = 32;
 pub const MAX_UA_SAMPLE_LEN: usize = 96;
@@ -13,6 +13,7 @@ pub struct UaSample {
     pub original_ua: String,
     pub hits: u64,
     pub last_seen: u64,
+    pub last_seen_mono: Instant,
 }
 
 #[derive(Default)]
@@ -86,12 +87,14 @@ impl UaSampleTable {
     }
 
     fn record_locked(&self, entries: &mut Vec<UaSample>, src_ip: String, ua: String, now: u64) {
+        let now_mono = Instant::now();
         if let Some(existing) = entries
             .iter_mut()
             .find(|e| e.src_ip == src_ip && e.original_ua == ua)
         {
             existing.hits = existing.hits.saturating_add(1);
             existing.last_seen = now;
+            existing.last_seen_mono = now_mono;
             return;
         }
         if entries.len() < MAX_UA_SAMPLES {
@@ -100,20 +103,22 @@ impl UaSampleTable {
                 original_ua: ua,
                 hits: 1,
                 last_seen: now,
+                last_seen_mono: now_mono,
             });
             return;
         }
-        // Evict the least-recently-seen entry to keep RAM strictly bounded.
+        // Evict the least-recently-seen entry using monotonic time to avoid NTP step skew.
         if let Some((idx, _)) = entries
             .iter()
             .enumerate()
-            .min_by_key(|(_, e)| (e.last_seen, e.hits))
+            .min_by_key(|(_, e)| (e.last_seen_mono, e.hits))
         {
             entries[idx] = UaSample {
                 src_ip,
                 original_ua: ua,
                 hits: 1,
                 last_seen: now,
+                last_seen_mono: now_mono,
             };
         }
     }
@@ -123,7 +128,11 @@ impl UaSampleTable {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
         };
-        out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.hits.cmp(&a.hits)));
+        out.sort_by(|a, b| {
+            b.last_seen_mono
+                .cmp(&a.last_seen_mono)
+                .then_with(|| b.hits.cmp(&a.hits))
+        });
         out
     }
 }
@@ -270,6 +279,9 @@ pub fn render_stats_json(
 }
 
 pub fn write_stats_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -283,7 +295,14 @@ pub fn write_stats_atomic(path: &Path, json: &str) -> std::io::Result<()> {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, json.as_bytes())?;
+    let _ = fs::remove_file(&tmp_path);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    f.write_all(json.as_bytes())?;
+    drop(f);
     fs::rename(&tmp_path, path)?;
     Ok(())
 }
@@ -364,6 +383,7 @@ mod tests {
             original_ua: "okhttp/4.12.0".to_string(),
             hits: 5,
             last_seen: 1700000000,
+            last_seen_mono: Instant::now(),
         }];
         let json = render_stats_json(&meta, &nfq, &ebpf, &samples);
         assert!(json.contains("\"ua_rewritten\":10"));

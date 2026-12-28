@@ -9,6 +9,8 @@ const SESSION_SHARDS: usize = 16;
 // at 60 minutes so long-lived game launcher / anti-cheat / chat Keep-Alive sockets
 // (e.g. Valorant / Riot Client / WeGame) are never evicted mid-match.
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
+// Hard per-shard cap (16 * 512 = 8192 concurrent flows) to bound RAM on 256MB routers.
+const MAX_SHARD_SESSIONS: usize = 512;
 
 pub struct SessionEntry {
     pub dfa: TcpStream,
@@ -20,7 +22,7 @@ pub struct SessionEntry {
 /// Allows:
 /// - Serialized sequence-aware processing across NFQUEUE workers; gaps are dropped for TCP retry.
 /// - Instant O(1) memory reclamation from the `NFNLGRP_CONNTRACK_DESTROY` listener thread.
-/// - Periodic 300s idle TTL sweep as a fallback.
+/// - Periodic 30s idle TTL sweep + per-shard capacity cap as a fallback.
 pub struct SessionTable {
     shards: Vec<Mutex<HashMap<u32, SessionEntry>>>,
 }
@@ -44,6 +46,15 @@ impl SessionTable {
         F: FnOnce(&mut TcpStream) -> R,
     {
         let mut map = self.shards[Self::shard_idx(conn_id)].lock().unwrap();
+        if !map.contains_key(&conn_id) && map.len() >= MAX_SHARD_SESSIONS {
+            if let Some(evict_id) = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_seen)
+                .map(|(&k, _)| k)
+            {
+                map.remove(&evict_id);
+            }
+        }
         let entry = map.entry(conn_id).or_insert_with(|| SessionEntry {
             dfa: TcpStream::new(),
             last_seen: now,
@@ -62,8 +73,12 @@ impl SessionTable {
         for shard in &self.shards {
             let mut map = shard.lock().unwrap();
             let before = map.len();
-            map.retain(|_, v| now.duration_since(v.last_seen) < SESSION_IDLE_TTL);
+            map.retain(|_, v| now.saturating_duration_since(v.last_seen) < SESSION_IDLE_TTL);
             removed += before - map.len();
+            let target_cap = map.len().max(32);
+            if map.capacity() > map.len().saturating_mul(4).max(64) {
+                map.shrink_to(target_cap);
+            }
         }
         removed
     }

@@ -51,6 +51,7 @@ const NFQA_CFG_F_CONNTRACK: u32 = 1 << 1;
 // NFQUEUE packet/verdict attributes (enum nfqnl_attr_type)
 const NFQA_PACKET_HDR: u16 = 1;
 const NFQA_VERDICT_HDR: u16 = 2;
+const NFQA_MARK: u16 = 3;
 const NFQA_PAYLOAD: u16 = 10;
 const NFQA_CT: u16 = 11;
 const NFQA_CAP_LEN: u16 = 13;
@@ -271,6 +272,7 @@ pub struct NfqPacketView {
     pub packet_id: u32,
     pub ct_id: Option<u32>,
     pub ct_mark: u32,
+    pub skb_mark: u32,
     pub payload_range: Option<(usize, usize)>,
     pub original_len: Option<u32>,
 }
@@ -364,7 +366,7 @@ pub struct NfqSocket {
 
 impl NfqSocket {
     pub fn open(queue_num: u16, queue_maxlen: u32, copy_range: u32) -> io::Result<Self> {
-        let fd = open_nf_netlink_socket(8 * 1024 * 1024)?;
+        let fd = open_nf_netlink_socket(2 * 1024 * 1024)?;
 
         // Set a short receive timeout so worker threads can react cleanly to shutdown signals.
         let tv = libc::timeval {
@@ -651,6 +653,7 @@ fn parse_nfq_packet(attrs: &[u8], base_offset: usize) -> Option<NfqPacketView> {
     let mut packet_id = None;
     let mut ct_id = None;
     let mut ct_mark = 0u32;
+    let mut skb_mark = 0u32;
     let mut payload_range = None;
     let mut original_len = None;
 
@@ -664,6 +667,9 @@ fn parse_nfq_packet(attrs: &[u8], base_offset: usize) -> Option<NfqPacketView> {
         match nla_type {
             NFQA_PACKET_HDR if val.len() >= 4 => {
                 packet_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
+            NFQA_MARK if val.len() >= 4 => {
+                skb_mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
             }
             NFQA_PAYLOAD => {
                 payload_range = Some((base_offset + pos + 4, base_offset + pos + nla_len));
@@ -683,6 +689,7 @@ fn parse_nfq_packet(attrs: &[u8], base_offset: usize) -> Option<NfqPacketView> {
         packet_id: packet_id?,
         ct_id,
         ct_mark,
+        skb_mark,
         payload_range,
         original_len,
     })

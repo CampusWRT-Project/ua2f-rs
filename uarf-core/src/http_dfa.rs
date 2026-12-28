@@ -167,6 +167,10 @@ pub struct HttpStreamDfa {
     is_chunked: bool,
     last_hdr_was_ua: bool,
     leading_crlf_bytes: u8,
+    cl_seen: bool,
+    cl_invalid: bool,
+    cl_cur_val: u64,
+    cl_cur_has_digit: bool,
     content_length: u64,
     body_remaining: u64,
     chunk_size_acc: u64,
@@ -215,6 +219,10 @@ impl HttpStreamDfa {
             is_chunked: false,
             last_hdr_was_ua: false,
             leading_crlf_bytes: 0,
+            cl_seen: false,
+            cl_invalid: false,
+            cl_cur_val: 0,
+            cl_cur_has_digit: false,
             content_length: 0,
             body_remaining: 0,
             chunk_size_acc: 0,
@@ -244,6 +252,10 @@ impl HttpStreamDfa {
         self.is_chunked = false;
         self.last_hdr_was_ua = false;
         self.leading_crlf_bytes = 0;
+        self.cl_seen = false;
+        self.cl_invalid = false;
+        self.cl_cur_val = 0;
+        self.cl_cur_has_digit = false;
         self.content_length = 0;
         self.body_remaining = 0;
         self.chunk_size_acc = 0;
@@ -297,6 +309,11 @@ impl HttpStreamDfa {
         }
     }
 
+    #[inline]
+    pub fn is_closed_offload(&self) -> bool {
+        matches!(self.state, State::ClosedOffload)
+    }
+
     /// Returns true if an out-of-order segment `[diff, diff + seg_len)` lies strictly
     /// within the remaining `Content-Length` fixed body (guaranteed zero HTTP headers).
     #[inline]
@@ -324,7 +341,11 @@ impl HttpStreamDfa {
         if self.hdr_name_overflow {
             return HeaderKind::Other;
         }
-        let name = &self.hdr_name[..self.hdr_name_len as usize];
+        let mut end = self.hdr_name_len as usize;
+        while end > 0 && (self.hdr_name[end - 1] == b' ' || self.hdr_name[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let name = &self.hdr_name[..end];
         if name == USER_AGENT_NAME {
             HeaderKind::UserAgent
         } else if name == CONNECTION_NAME {
@@ -364,6 +385,21 @@ impl HttpStreamDfa {
         self.saw_conn_close || (self.is_http_1_0 && !self.saw_conn_keepalive)
     }
 
+    fn flush_cl_value(&mut self) {
+        if !self.cl_cur_has_digit {
+            self.cl_invalid = true;
+            return;
+        }
+        if self.cl_seen && self.cl_cur_val != self.content_length {
+            self.cl_invalid = true;
+        } else {
+            self.cl_seen = true;
+            self.content_length = self.cl_cur_val;
+        }
+        self.cl_cur_val = 0;
+        self.cl_cur_has_digit = false;
+    }
+
     fn finish_headers(&mut self) {
         self.last_hdr_was_ua = false;
         if self.is_connect_method || self.saw_upgrade {
@@ -372,6 +408,10 @@ impl HttpStreamDfa {
             self.chunk_size_acc = 0;
             self.chunk_size_has_digit = false;
             self.state = State::ChunkSize;
+        } else if self.cl_invalid {
+            // Ambiguous/duplicate conflicting Content-Length: stay conservative and
+            // re-arm request parsing rather than skipping potential pipelined headers.
+            self.reset_for_next_request();
         } else if self.content_length > 0 {
             self.body_remaining = self.content_length;
             self.state = State::BodyFixed;
@@ -450,7 +490,11 @@ impl HttpStreamDfa {
                     let mut exact = false;
                     let mut prefix = false;
                     for &m in HTTP_METHODS {
-                        if cur == m {
+                        if cur == m
+                            || (cur.len() == m.len()
+                                && &cur[..cur.len() - 1] == &m[..m.len() - 1]
+                                && cur[cur.len() - 1] == b'\t')
+                        {
                             exact = true;
                             break;
                         }
@@ -461,7 +505,7 @@ impl HttpStreamDfa {
 
                     if exact {
                         self.confirmed_http = true;
-                        self.is_connect_method = cur == b"CONNECT ";
+                        self.is_connect_method = cur == b"CONNECT " || cur == b"CONNECT\t";
                         self.req_tail_len = 0;
                         self.state = State::RequestLine;
                     } else if !prefix {
@@ -556,7 +600,8 @@ impl HttpStreamDfa {
                             }
                             HeaderKind::ContentLength => {
                                 self.last_hdr_was_ua = false;
-                                self.content_length = 0;
+                                self.cl_cur_val = 0;
+                                self.cl_cur_has_digit = false;
                                 self.state = State::ContentLenValue;
                             }
                             HeaderKind::TransferEncoding => {
@@ -660,14 +705,23 @@ impl HttpStreamDfa {
                     let b = data[i];
                     i += 1;
                     if b == b'\r' {
+                        self.flush_cl_value();
                         self.state = State::HeaderValueLf;
                     } else if b == b'\n' {
+                        self.flush_cl_value();
                         self.state = State::HeaderStart;
+                    } else if b == b',' {
+                        self.flush_cl_value();
+                    } else if b == b' ' || b == b'\t' {
+                        // OWS around Content-Length value(s)
                     } else if b.is_ascii_digit() {
-                        self.content_length = self
-                            .content_length
+                        self.cl_cur_has_digit = true;
+                        self.cl_cur_val = self
+                            .cl_cur_val
                             .saturating_mul(10)
                             .saturating_add((b - b'0') as u64);
+                    } else {
+                        self.cl_invalid = true;
                     }
                 }
 
@@ -837,7 +891,9 @@ impl HttpStreamDfa {
     }
 
     fn enter_chunk_body(&mut self) {
-        if self.chunk_size_has_digit && self.chunk_size_acc == 0 {
+        if !self.chunk_size_has_digit {
+            self.reset_for_next_request();
+        } else if self.chunk_size_acc == 0 {
             self.state = State::ChunkTrailerStart;
         } else {
             self.chunk_rem = self.chunk_size_acc;
@@ -1045,5 +1101,24 @@ mod tests {
         apply_spans(&mut req, &spans, b"");
         assert!(!req.windows(9).any(|w| w == b"FirstLine"));
         assert!(!req.windows(12).any(|w| w == b"SecondFolded"));
+    }
+
+    #[test]
+    fn p1_03_ows_before_colon_tab_after_method_and_dup_content_length() {
+        let mut dfa1 = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let mut req1 = b"GET\t/ HTTP/1.1\r\nHost: a.com\r\nUser-Agent : Leak1/1.0\r\n\r\n".to_vec();
+        assert_eq!(dfa1.feed(&req1, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut req1, &spans, b"");
+        assert!(!req1.windows(5).any(|w| w == b"Leak1"));
+
+        let mut dfa2 = HttpStreamDfa::new();
+        spans.clear();
+        let mut req2 = b"POST /a HTTP/1.1\r\nContent-Length: 5, 5\r\nUser-Agent: Leak2/1.0\r\n\r\nhelloGET /b HTTP/1.1\r\nUser-Agent: Leak3/1.0\r\n\r\n".to_vec();
+        dfa2.feed(&req2, &mut spans);
+        apply_spans(&mut req2, &spans, b"");
+        assert!(!req2.windows(5).any(|w| w == b"Leak2"));
+        assert!(!req2.windows(5).any(|w| w == b"Leak3"));
     }
 }

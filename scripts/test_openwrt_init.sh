@@ -327,6 +327,7 @@ procd_set_param() { printf 'set %s\n' "$*" >> "$PROCD_CMD_FILE"; }
 procd_append_param() { printf 'append %s\n' "$*" >> "$PROCD_CMD_FILE"; }
 procd_close_instance() { printf 'closed\n' >> "$PROCD_CMD_FILE"; }
 procd_add_reload_trigger() { :; }
+procd_add_config_trigger() { :; }
 modprobe() { :; }
 
 # Reapplying rules must be atomic, and a failed transaction must retain dispatch.
@@ -349,7 +350,7 @@ for l3_option in ttl ipid_zero; do
 		if [ "$l3_option" = ttl ]; then UCI_ttl=64; else UCI_ipid_zero=1; fi
 		start_service
 		RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
-		assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "L3 must inspect classified TCP too"
+		assert_not_contains "$RULES" 'ct direction original ct mark & 0x000fffff == 43 return' "L3 must inspect classified TCP too"
 		assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue num 10010-10013' "L3 must inspect UDP"
 		assert_not_contains "$RULES" 'flow add' "L3 must not use flow offload"
 		assert_not_contains "$RULES" 'tcp dport 443 return' "L3 HTTPS must survive TC attachment loss"
@@ -361,7 +362,7 @@ done
 setup_sandbox "ua_only_fastpaths"
 start_service
 RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
-assert_contains "$RULES" 'ct direction original ct mark 43 return' "UA-only retains non-HTTP bypass"
+assert_contains "$RULES" 'ct direction original ct mark & 0x000fffff == 43 return' "UA-only retains non-HTTP bypass"
 assert_contains "$RULES" 'tcp dport 443 return' "UA-only retains HTTPS bypass"
 assert_not_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "UA-only does not queue UDP"
 assert_not_contains "$RULES" ' bypass' "missing NFQUEUE listeners must fail closed"
@@ -496,7 +497,7 @@ MOCK_NFT_HW_FAIL=1
 MOCK_NFT_SW_FAIL=1
 setup_firewall 10010 10013 0 1 hardware 'eth0, eth1' br-lan 1 1 0 1
 RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
-assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "fallback keeps TCP L3 coverage"
+assert_not_contains "$RULES" 'ct direction original ct mark & 0x000fffff == 43 return' "fallback keeps TCP L3 coverage"
 assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "fallback keeps UDP L3 coverage"
 assert_not_contains "$(printf '%s\n' "$RULES" | sed -n '/ct direction original.*queue/p')" ' bypass' "protected fallback queues fail closed"
 assert_contains "$RULES" 'tcp sport != 22 counter queue num 10010-10013 bypass' "reply injection does not blackhole on missing listener"
@@ -664,7 +665,7 @@ UCI_flow_offload="auto"
 start_service
 RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
-assert_contains "$RUNTIME_NFT_CONTENT" "meta mark 0x200cf meta mark set 0 counter return" "clears desync inject skb mark"
+assert_contains "$RUNTIME_NFT_CONTENT" "meta mark & 0x000fffff == 0x200cf meta mark set meta mark & 0xfff00000 counter return" "clears desync inject skb mark"
 assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
 assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"
 assert_not_contains "$RUNTIME_NFT_CONTENT" "tcp sport != { 22, 443 }" "explicit desync_ports 443 keeps reply SYN-ACK rule focused on non-SSH traffic"

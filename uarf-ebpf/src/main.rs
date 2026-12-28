@@ -657,8 +657,8 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         return Some(TC_ACT_OK);
     }
 
-    // Empty TCP segment (pure ACK / window update, no FIN/RST): bypass NFQUEUE
-    if ip_tot_len > 0 && ip_tot_len <= 20 + tcp_doff && (tcp_flags & 0x05) == 0 {
+    // Empty TCP segment (pure ACK / window update, no FIN/RST, not a fragmented IPv4 packet): bypass NFQUEUE
+    if (frag_flags & 0x2000) == 0 && ip_tot_len == 20 + tcp_doff && (tcp_flags & 0x05) == 0 {
         unsafe {
             let cur_mark = (*skb).mark;
             (*skb).mark = (cur_mark & !UARF_RESERVED_MARK_MASK) | EBPF_SKB_MARK_BYPASS_EMPTY;
@@ -820,9 +820,9 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         return Ok(TC_ACT_OK);
     }
 
-    // Empty TCP segment (pure ACK / window update, no FIN/RST): mark 0x2002e while
+    // Empty TCP segment (pure ACK / window update, no FIN/RST, not a fragmented IPv4 packet): mark 0x2002e while
     // preserving upper policy-routing / QoS bits (0xfff0_0000) so nftables skips NFQUEUE.
-    if ip_tot_len > 0 && ip_tot_len <= ihl + tcp_doff && (tcp_flags & 0x05) == 0 {
+    if (frag_flags & 0x2000) == 0 && ip_tot_len == ihl + tcp_doff && (tcp_flags & 0x05) == 0 {
         unsafe {
             let cur_mark = (*ctx.skb.skb).mark;
             (*ctx.skb.skb).mark =

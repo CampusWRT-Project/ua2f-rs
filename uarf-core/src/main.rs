@@ -204,7 +204,7 @@ fn parse_args() -> Config {
     let mut cfg = Config {
         queue_start: DEFAULT_QUEUE_START,
         queue_count: DEFAULT_QUEUE_COUNT,
-        queue_maxlen: 16384,
+        queue_maxlen: 4096,
         ua_template: Vec::new(), // empty => fill with 'F'
         verbose: false,
         ebpf_obj: None,
@@ -234,7 +234,7 @@ fn parse_args() -> Config {
                 i += 2;
             }
             "--maxlen" if i + 1 < args.len() => {
-                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(16384);
+                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(4096);
                 i += 2;
             }
             "-f" | "--ua" if i + 1 < args.len() => {
@@ -419,7 +419,33 @@ fn run_worker(
             }
 
             let tcp_info = parse_tcp_from_ip(pkt, ip);
-            let (preserved_mark, cur_mark) = split_connmark(view.ct_mark, cfg.preserve_mark_mask);
+            let (ct_high, cur_mark) = split_connmark(view.ct_mark, cfg.preserve_mark_mask);
+            let preserved_mark =
+                ct_high | (view.skb_mark & sanitize_preserve_mark_mask(cfg.preserve_mark_mask));
+
+            // Defense-in-depth: honor bypass_intranet on original-direction packets even if
+            // redirected here via fragmentation or non-standard nftables rules.
+            let is_reply_synack = tcp_info.is_some_and(|info| (info.tcp_flags & 0x12) == 0x12);
+            if cfg.pkt_cfg.bypass_intranet != 0 && !is_reply_synack {
+                let dst_intranet = if ip.is_ipv6 {
+                    if pkt.len() >= 40 {
+                        let mut dst16 = [0u8; 16];
+                        dst16.copy_from_slice(&pkt[24..40]);
+                        is_intranet_dst(true, &dst16)
+                    } else {
+                        false
+                    }
+                } else if pkt.len() >= 20 {
+                    let mut dst16 = [0u8; 16];
+                    dst16[..4].copy_from_slice(&pkt[16..20]);
+                    is_intranet_dst(false, &dst16)
+                } else {
+                    false
+                };
+                if dst_intranet {
+                    return (false, None, None);
+                }
+            }
 
             // Desync Inject: on incoming reply-direction SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
             if cfg.pkt_cfg.desync_inject != 0 {
@@ -492,7 +518,9 @@ fn run_worker(
             let conn_id = view.ct_id.unwrap_or(info.flow_hash);
             let is_syn = info.tcp_flags & 0x12 == 0x02;
             if is_syn {
-                sessions.with_session(conn_id, Instant::now(), |stream| stream.observe_syn(info.seq));
+                sessions.with_session(conn_id, Instant::now(), |stream| {
+                    stream.observe_syn(info.seq, info.payload_len)
+                });
             }
             // Keep FIN history until conntrack destruction: data may still retransmit.
             if info.payload_len == 0 {
@@ -724,6 +752,10 @@ fn main() {
             libc::SIGUSR1,
             handle_usr1 as *const () as libc::sighandler_t,
         );
+        libc::signal(
+            libc::SIGHUP,
+            handle_usr1 as *const () as libc::sighandler_t,
+        );
     }
 
     let started_at = Instant::now();
@@ -734,6 +766,52 @@ fn main() {
         .stats_file
         .as_ref()
         .map(|_| Arc::new(UaSampleTable::new()));
+
+    let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
+        Some(end) => end,
+        None => {
+            eprintln!(
+                "[uarf-core] fatal: invalid NFQUEUE range start={} count={} (exceeds 65535)",
+                cfg.queue_start, cfg.queue_count
+            );
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!(
+        "[uarf-core] starting on NFQUEUE {}..={} (workers={}, ua_mode={})",
+        cfg.queue_start,
+        queue_end,
+        cfg.queue_count,
+        if cfg.ua_template.is_empty() {
+            "repeat-'F'"
+        } else {
+            "custom"
+        }
+    );
+
+    // Bind every NFQUEUE before loading eBPF or spawning workers. A failed bind must abort
+    // cleanly without leaving an eBPF TC hook attached.
+    let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
+    for idx in 0..cfg.queue_count {
+        let qnum = cfg.queue_start + idx;
+        match retry_queue_busy(
+            || NfqSocket::open(qnum, cfg.queue_maxlen, MAX_PACKET_COPY),
+            || {
+                thread::sleep(Duration::from_millis(50));
+                !SHUTDOWN.load(Ordering::Relaxed)
+            },
+        ) {
+            Ok(sock) => nfq_sockets.push((qnum, sock)),
+            Err(e) => {
+                eprintln!(
+                    "[uarf-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
+                    cfg.queue_maxlen
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Optional Stage-2 Aya eBPF TC fast-path loader (with graceful fallback to pure NFQUEUE).
     #[cfg(feature = "ebpf")]
@@ -771,53 +849,6 @@ fn main() {
         }
         _ => None,
     };
-
-    let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
-        Some(end) => end,
-        None => {
-            eprintln!(
-                "[uarf-core] fatal: invalid NFQUEUE range start={} count={} (exceeds 65535)",
-                cfg.queue_start, cfg.queue_count
-            );
-            std::process::exit(1);
-        }
-    };
-
-    eprintln!(
-        "[uarf-core] starting on NFQUEUE {}..={} (workers={}, ua_mode={})",
-        cfg.queue_start,
-        queue_end,
-        cfg.queue_count,
-        if cfg.ua_template.is_empty() {
-            "repeat-'F'"
-        } else {
-            "custom"
-        }
-    );
-
-    // Bind every NFQUEUE before spawning any worker. A single failed bind must abort
-    // startup instead of leaving that queue to `bypass`, which would silently leak
-    // unrewritten User-Agent packets.
-    let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
-    for idx in 0..cfg.queue_count {
-        let qnum = cfg.queue_start + idx;
-        match retry_queue_busy(
-            || NfqSocket::open(qnum, cfg.queue_maxlen, MAX_PACKET_COPY),
-            || {
-                thread::sleep(Duration::from_millis(50));
-                !SHUTDOWN.load(Ordering::Relaxed)
-            },
-        ) {
-            Ok(sock) => nfq_sockets.push((qnum, sock)),
-            Err(e) => {
-                eprintln!(
-                    "[uarf-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
-                    cfg.queue_maxlen
-                );
-                std::process::exit(1);
-            }
-        }
-    }
 
     // Conntrack DESTROY event listener + periodic 300s idle session sweeper.
     let ct_sessions = Arc::clone(&sessions);

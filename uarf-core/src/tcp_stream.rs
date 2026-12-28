@@ -98,14 +98,25 @@ impl TcpStream {
                 break;
             }
         }
+        if self.dfa.is_closed_offload() {
+            self.verdict = FlowVerdict::HttpCloseOffload;
+        }
     }
 
-    pub fn observe_syn(&mut self, seq: u32) {
-        if self.syn_seq != Some(seq) {
-            *self = Self::new();
-            self.syn_seq = Some(seq);
-            self.dfa.next_seq = Some(seq.wrapping_add(1));
+    pub fn observe_syn(&mut self, seq: u32, payload_len: usize) {
+        if self.syn_seq == Some(seq) {
+            return;
         }
+        // Ignore mid-stream SYNs once payload has already been seen on this conntrack flow
+        // (avoids spoofed/late SYN resetting DFA state mid-request).
+        if self.dfa.next_seq.is_some() && !self.history.is_empty() {
+            return;
+        }
+        *self = Self::new();
+        self.syn_seq = Some(seq);
+        // RFC 7413 TFO SYNs carry payload starting at seq+1; keep next_seq at seq+1 either way.
+        let _ = payload_len;
+        self.dfa.next_seq = Some(seq.wrapping_add(1));
     }
 
     /// `None` means the packet must be dropped; no parser state was advanced.
@@ -237,7 +248,7 @@ mod tests {
     #[test]
     fn gap_is_dropped_without_advancing_and_retry_succeeds() {
         let mut stream = TcpStream::new();
-        stream.observe_syn(99);
+        stream.observe_syn(99, 0);
         let first = b"GET / HTTP/1.1\r\nUser-Ag";
         let second = b"ent: ";
         let third = b"SecretUA/1.0\r\n\r\n";
@@ -292,7 +303,7 @@ mod tests {
     #[test]
     fn out_of_order_fixed_body_passes_and_rewrites_next_keepalive_request() {
         let mut stream = TcpStream::new();
-        stream.observe_syn(99);
+        stream.observe_syn(99, 0);
         let hdr = b"POST /up HTTP/1.1\r\nContent-Length: 10\r\nUser-Agent: Secret1\r\n\r\n";
         let body1 = b"01234";
         let body2 = b"56789";

@@ -39,6 +39,7 @@ function renderStatus(isRunning) {
 return view.extend({
 	render: function() {
 		let m, s, o;
+		const self = this;
 
 		m = new form.Map(
 			'uarf',
@@ -49,13 +50,16 @@ return view.extend({
 		s = m.section(form.TypedSection);
 		s.anonymous = true;
 		s.render = function() {
-			poll.add(function() {
+			if (self._pollFn)
+				poll.remove(self._pollFn);
+			self._pollFn = function() {
 				return L.resolveDefault(getServiceStatus(), false).then(function(running) {
 					const el = document.getElementById('uarf_status');
 					if (el)
 						el.innerHTML = renderStatus(running);
 				});
-			});
+			};
+			poll.add(self._pollFn);
 
 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
 				E('p', { id: 'uarf_status' }, _('Collecting data…'))
@@ -80,6 +84,13 @@ return view.extend({
 		);
 		o.placeholder = 'FFFF...';
 		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+			if (/[\r\n]/.test(value))
+				return 'CR/LF characters are not allowed';
+			return true;
+		};
 
 		o = s.taboption(
 			'general',
@@ -101,6 +112,16 @@ return view.extend({
 		o.datatype = 'port';
 		o.default = '10010';
 		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			const start = parseInt(value, 10);
+			if (isNaN(start) || start < 0 || start > 65535)
+				return 'Invalid port number';
+			const qEl = document.querySelector('[data-widget-id$=".queues"] input');
+			const queues = qEl ? (parseInt(qEl.value, 10) || 1) : 1;
+			if (start + queues - 1 > 65535)
+				return 'NFQUEUE range exceeds 65535';
+			return true;
+		};
 
 		o = s.taboption(
 			'general',
@@ -115,7 +136,7 @@ return view.extend({
 		o.inputtitle = _('Open UA Test Page');
 		o.inputstyle = 'apply';
 		o.onclick = function() {
-			window.open('http://ua-check.stagoh.com/', '_blank');
+			window.open('http://ua-check.stagoh.com/', '_blank', 'noopener,noreferrer');
 		};
 
 		// --- eBPF & Flowtable Offload ---
@@ -197,6 +218,17 @@ return view.extend({
 		);
 		o.placeholder = _('Auto-detect');
 		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+			const parts = value.split(/[\s,]+/).filter(Boolean);
+			for (let i = 0; i < parts.length; i++) {
+				const t = parts[i];
+				if (t === '.' || t === '..' || t.length > 15 || !/^[A-Za-z0-9._@-]+$/.test(t))
+					return 'Invalid interface name: ' + t;
+			}
+			return true;
+		};
 		o.depends('flow_offload', 'auto');
 		o.depends('flow_offload', 'hardware');
 		o.depends('flow_offload', 'software');
@@ -233,6 +265,21 @@ return view.extend({
 		o = s.taboption('l3_desync', form.Value, 'desync_ports', _('Desync Target Ports'), _('Comma-separated ports (e.g. 80,443). Leave empty for all ports.'));
 		o.placeholder = '80,443';
 		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+			const parts = value.split(/[\s,]+/).filter(Boolean);
+			if (parts.length > 8)
+				return 'Maximum 8 desync ports allowed';
+			for (let i = 0; i < parts.length; i++) {
+				if (!/^[0-9]+$/.test(parts[i]))
+					return 'Invalid port: ' + parts[i];
+				const p = parseInt(parts[i], 10);
+				if (p < 1 || p > 65535)
+					return 'Port must be between 1 and 65535';
+			}
+			return true;
+		};
 
 		return m.render();
 	}
