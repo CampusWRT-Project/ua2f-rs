@@ -35,7 +35,7 @@ make_apk() {
         'chown -R 0:0 "$1"; shift; exec "$@"' sh "$root" "$APK_TOOL" mkpkg \
         --info "name:$name" --info "version:$version" --info "arch:$arch" \
         --info 'license:MIT' --info 'origin:uarf' --info 'maintainer:uarf contributors' \
-        --info 'url:https://github.com/NeolnaX/ua2f-rs' \
+        --info 'url:https://github.com/CampusWRT-Project/ua2f-rs' \
         --info 'description:UARF sequence-aware HTTP UA rewriting and OpenWrt integration' \
         --info "depends:$depends" --files "$root" --output "$OUT/$name-$version.apk"
     echo "[package] created $OUT/$name-$version.apk (unsigned)"

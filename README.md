@@ -22,7 +22,7 @@ cargo build -p uarf-core --release
 ## OpenWrt Packaging & CampusWRT-CI Integration
 
 - The OpenWrt package definition, init script, default UCI config, hotplug hook, and prebuilt eBPF ELF live under [`openwrt/uarf`](openwrt/uarf).
-- This repository is integrated as the core anti-detection engine inside [`NeolnaX/CampusWRT-CI`](https://github.com/NeolnaX/CampusWRT-CI), where `campusguard` orchestrates `nftables` queue dispatch, dual-WAN policy routing mark preservation, and LuCI telemetry around `uarf-core`.
+- This repository is integrated as the core anti-detection engine inside [`CampusWRT-Project/CampusWRT-CI`](https://github.com/CampusWRT-Project/CampusWRT-CI), where `campusguard` orchestrates `nftables` queue dispatch, dual-WAN policy routing mark preservation, and LuCI telemetry around `uarf-core`.
 
 ## License
 

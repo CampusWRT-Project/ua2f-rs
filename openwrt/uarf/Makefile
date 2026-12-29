@@ -47,7 +47,7 @@ define Package/uarf
   CATEGORY:=Network
   SUBMENU:=Routing and Redirection
   TITLE:=High-performance Rust User-Agent rewriter (eBPF + Flowtable)
-  URL:=https://github.com/NeolnaX/ua2f-rs
+  URL:=https://github.com/CampusWRT-Project/ua2f-rs
   DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-nft-queue +kmod-nf-conntrack-netlink +kmod-nft-offload +kmod-sched-core +kmod-sched-bpf
 endef
 
