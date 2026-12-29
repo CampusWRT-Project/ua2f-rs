@@ -24,13 +24,37 @@ bash "$ROOT/scripts/package_release.sh" \
   --ebpf "$FAKE_EBPF" \
   --out-dir "$TMP_DIR/dist-x86"
 bash "$ROOT/scripts/verify_package_release.sh" \
+  --bin "$FAKE_BIN" \
   --target x86_64-unknown-linux-musl \
   --version v0.1.0-git.abc1234 \
   --ebpf "$FAKE_EBPF" \
   --dist-dir "$TMP_DIR/dist-x86"
 
+# Rebuild with unrelated file timestamps and a different umask.
+touch -d @123456789 "$FAKE_BIN" "$FAKE_EBPF"
+(umask 077
+  bash "$ROOT/scripts/package_release.sh" --target x86_64-unknown-linux-musl \
+    --version v0.1.0-git.abc1234 --bin "$FAKE_BIN" --ebpf "$FAKE_EBPF" \
+    --out-dir "$TMP_DIR/rebuilt")
+for archive in "$TMP_DIR"/dist-x86/*; do
+  cmp "$archive" "$TMP_DIR/rebuilt/${archive##*/}"
+done
+for input in "$FAKE_BIN" "$FAKE_EBPF"; do
+  cp -p "$input" "$input.orig"
+  printf 'X' | dd of="$input" bs=1 seek=5 conv=notrunc status=none
+  if bash "$ROOT/scripts/verify_package_release.sh" --target x86_64-unknown-linux-musl \
+      --version v0.1.0-git.abc1234 --bin "$FAKE_BIN" --ebpf "$FAKE_EBPF" \
+      --dist-dir "$TMP_DIR/dist-x86" 2>"$TMP_DIR/error"; then
+    echo "FAIL: accepted different content for $input" >&2
+    exit 1
+  fi
+  grep -q 'SHA-256 mismatch' "$TMP_DIR/error"
+  mv "$input.orig" "$input"
+done
+
 # Negative check: --no-ebpf verifier must reject an archive that contains uarf-ebpf
 if bash "$ROOT/scripts/verify_package_release.sh" \
+  --bin "$FAKE_BIN" \
   --target x86_64-unknown-linux-musl \
   --version v0.1.0-git.abc1234 \
   --no-ebpf \
@@ -47,6 +71,7 @@ bash "$ROOT/scripts/package_release.sh" \
   --ebpf "$FAKE_EBPF" \
   --out-dir "$TMP_DIR/dist-aarch64"
 bash "$ROOT/scripts/verify_package_release.sh" \
+  --bin "$FAKE_BIN" \
   --target aarch64-unknown-linux-musl \
   --version 0.1.0 \
   --ebpf "$FAKE_EBPF" \
@@ -60,6 +85,7 @@ bash "$ROOT/scripts/package_release.sh" \
   --ebpf "$FAKE_EBPF" \
   --out-dir "$TMP_DIR/dist-mipsel"
 bash "$ROOT/scripts/verify_package_release.sh" \
+  --bin "$FAKE_BIN" \
   --target mipsel-unknown-linux-musl \
   --version v0.1.0 \
   --no-ebpf \

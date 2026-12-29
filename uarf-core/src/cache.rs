@@ -12,9 +12,54 @@ const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
 // Hard per-shard cap (16 * 512 = 8192 concurrent flows) to bound RAM on 256MB routers.
 const MAX_SHARD_SESSIONS: usize = 512;
 
-pub struct SessionEntry {
-    pub dfa: TcpStream,
-    pub last_seen: Instant,
+#[derive(Default)]
+pub struct ReorderState {
+    pub reordered_seq_end: Option<u32>,
+    pub desync_pkts: u8,
+    pub desync_bytes: u32,
+}
+
+impl ReorderState {
+    /// Returns `true` while the per-connection desync reorder budget has room.
+    #[inline]
+    pub fn desync_reorder_budget_remaining(&self, max_bytes: u32, max_packets: u32) -> bool {
+        self.desync_bytes < max_bytes && (self.desync_pkts as u32) < max_packets
+    }
+
+    /// Returns `true` when `seq` starts before the end of the last reordered payload.
+    #[inline]
+    pub fn is_reordered_retransmit(&self, seq: u32) -> bool {
+        self.reordered_seq_end
+            .is_some_and(|end| (seq.wrapping_sub(end) as i32) < 0)
+    }
+
+    /// Commits one successfully sent/reordered packet and reports whether budget remains.
+    ///
+    /// Callers must only invoke this after both the raw second-half send and the local
+    /// first-half truncation succeeded, so failed sends never consume reorder budget.
+    pub fn commit_desync_reorder(
+        &mut self,
+        seq: u32,
+        payload_len: usize,
+        max_bytes: u32,
+        max_packets: u32,
+    ) -> bool {
+        self.desync_pkts = self.desync_pkts.saturating_add(1);
+        self.desync_bytes = self.desync_bytes.saturating_add(payload_len as u32);
+        self.reordered_seq_end = Some(seq.wrapping_add(payload_len as u32));
+        self.desync_reorder_budget_remaining(max_bytes, max_packets)
+    }
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub http: Option<TcpStream>,
+    pub reorder: ReorderState,
+}
+
+struct SessionEntry {
+    session: Session,
+    last_seen: Instant,
 }
 
 /// Sharded concurrent HTTP stream session table keyed by Netfilter conntrack `conn_id` (`CTA_ID`).
@@ -54,22 +99,43 @@ impl SessionTable {
         (conn_id as usize) & (SESSION_SHARDS - 1)
     }
 
-    pub fn with_session<F, R>(&self, conn_id: u32, now: Instant, f: F) -> R
-    where
-        F: FnOnce(&mut TcpStream) -> R,
-    {
+    /// Check admission only on a miss, before allocating a stream or evicting a peer.
+    pub fn with_session<R>(
+        &self,
+        conn_id: u32,
+        admit: impl FnOnce() -> bool,
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> Option<R> {
+        use std::collections::hash_map::Entry;
         let mut map = lock_shard(&self.shards[Self::shard_idx(conn_id)]);
-        if !map.contains_key(&conn_id) && map.len() >= MAX_SHARD_SESSIONS {
+        let now = Instant::now();
+        let new_entry = || SessionEntry {
+            session: Session::default(),
+            last_seen: now,
+        };
+        let entry = if map.len() < MAX_SHARD_SESSIONS {
+            match map.entry(conn_id) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    if !admit() {
+                        return None;
+                    }
+                    e.insert(new_entry())
+                }
+            }
+        } else if let Some(entry) = map.get_mut(&conn_id) {
+            entry
+        } else {
+            if !admit() {
+                return None;
+            }
             if let Some(evict_id) = map.iter().min_by_key(|(_, e)| e.last_seen).map(|(&k, _)| k) {
                 map.remove(&evict_id);
             }
-        }
-        let entry = map.entry(conn_id).or_insert_with(|| SessionEntry {
-            dfa: TcpStream::new(),
-            last_seen: now,
-        });
+            map.entry(conn_id).or_insert_with(new_entry)
+        };
         entry.last_seen = now;
-        f(&mut entry.dfa)
+        Some(f(&mut entry.session))
     }
 
     pub fn remove(&self, conn_id: u32) -> bool {
@@ -100,6 +166,27 @@ impl SessionTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_miss_never_evicts_a_live_stream() {
+        let sessions = SessionTable::new();
+        for key in 0..MAX_SHARD_SESSIONS {
+            let id = (key * SESSION_SHARDS) as u32;
+            assert_eq!(sessions.with_session(id, || false, |_| ()), None);
+            assert_eq!(sessions.with_session(id, || true, |_| ()), Some(()));
+        }
+        let next = (MAX_SHARD_SESSIONS * SESSION_SHARDS) as u32;
+        assert_eq!(sessions.with_session(next, || false, |_| ()), None);
+        for key in 0..MAX_SHARD_SESSIONS {
+            let id = (key * SESSION_SHARDS) as u32;
+            assert_eq!(
+                sessions.with_session(id, || unreachable!(), |_| ()),
+                Some(())
+            );
+        }
+        assert_eq!(sessions.with_session(next, || true, |_| ()), Some(()));
+        assert_eq!(sessions.len(), MAX_SHARD_SESSIONS);
+    }
 
     #[test]
     fn poisoned_shard_is_repaired_before_reuse() {

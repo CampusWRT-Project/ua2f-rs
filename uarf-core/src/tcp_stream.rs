@@ -2,7 +2,6 @@
 //! order: TCP will retry them after the missing bytes have arrived. Old bytes
 //! are rewritten from retained sequence ranges, never from a fresh parser.
 use std::collections::VecDeque;
-use std::ops::{Deref, DerefMut};
 
 use smallvec::SmallVec;
 
@@ -15,7 +14,7 @@ const MAX_OOB_BODY_RANGES: usize = 8;
 struct RewriteRecord {
     seq: u32,
     len: usize,
-    spans: SmallVec<[UaSpan; 8]>,
+    spans: SmallVec<[UaSpan; 1]>,
 }
 
 pub struct TcpStream {
@@ -27,19 +26,6 @@ pub struct TcpStream {
     verdict: FlowVerdict,
     /// Out-of-order TCP ranges already accepted strictly inside a `Content-Length` body.
     oob_body_ranges: SmallVec<[(u32, u32); MAX_OOB_BODY_RANGES]>,
-}
-
-impl Deref for TcpStream {
-    type Target = HttpStreamDfa;
-    fn deref(&self) -> &Self::Target {
-        &self.dfa
-    }
-}
-
-impl DerefMut for TcpStream {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.dfa
-    }
 }
 
 impl TcpStream {
@@ -192,18 +178,21 @@ impl TcpStream {
             offset: span.offset + old_len,
             ..*span
         }));
-        self.history.push_back(RewriteRecord {
-            seq: new_seq,
-            len,
-            spans: fresh,
-        });
-        self.history_bytes += len;
-        while self.history.len() > HISTORY_PACKETS || self.history_bytes > HISTORY_BYTES {
+        // Replay before expiring records. Pushing into a full deque first
+        // would permanently double its allocation at segment 129.
+        while self.history.len() >= HISTORY_PACKETS || len > HISTORY_BYTES - self.history_bytes {
             let Some(old) = self.history.pop_front() else {
-                self.history_bytes = 0;
                 break;
             };
             self.history_bytes -= old.len;
+        }
+        if len <= HISTORY_BYTES {
+            self.history.push_back(RewriteRecord {
+                seq: new_seq,
+                len,
+                spans: SmallVec::from_slice(&fresh),
+            });
+            self.history_bytes += len;
         }
         self.next_seq = Some(seq.wrapping_add(payload.len() as u32));
         if !self.oob_body_ranges.is_empty() {
@@ -311,14 +300,50 @@ mod tests {
     }
 
     #[test]
-    fn old_history_and_late_segments_fail_closed() {
+    fn bounded_history_retains_allocation_and_replay_window() {
         let mut stream = TcpStream::new();
         let req = b"GET / HTTP/1.1\r\nUser-Agent: Secret\r\n\r\n";
-        for i in 0..HISTORY_PACKETS + 1 {
-            rewrite(&mut stream, 100 + (i * req.len()) as u32, req).unwrap();
+        let seq = |i: usize| u32::MAX.wrapping_add((i * req.len()) as u32);
+        for i in 0..4096 {
+            rewrite(&mut stream, seq(i), req).unwrap();
+            if i >= HISTORY_PACKETS - 1 {
+                assert_eq!(stream.history.capacity(), HISTORY_PACKETS);
+                assert_eq!(stream.history.len(), HISTORY_PACKETS);
+                assert_eq!(stream.history_bytes, HISTORY_PACKETS * req.len());
+                assert_eq!(stream.history[0].seq, seq(i + 1 - HISTORY_PACKETS));
+            }
         }
-        assert!(rewrite(&mut stream, 100, req).is_none());
-        assert_eq!(stream.history.len(), HISTORY_PACKETS);
+        assert!(rewrite(&mut stream, seq(4096 - HISTORY_PACKETS - 1), req).is_none());
+        assert!(rewrite(&mut stream, seq(4096 - HISTORY_PACKETS), req).is_some());
+    }
+
+    #[test]
+    fn byte_limit_evicts_whole_records_and_skips_oversized_segments() {
+        let mut stream = TcpStream::new();
+        let mut spans = SmallVec::new();
+        let body = vec![b'x'; HISTORY_BYTES + 1];
+        let mut seq = 0;
+        for (len, retained) in [(65535, 65535), (1, 65536), (1, 2), (65537, 0)] {
+            stream.feed_segment(seq, &body[..len], &mut spans).unwrap();
+            seq += len as u32;
+            assert_eq!(stream.history_bytes, retained);
+        }
+        assert!(stream.history.is_empty());
+        assert_eq!(stream.next_seq, Some(seq));
+    }
+
+    #[test]
+    fn pipelined_spans_replay_across_wrap_and_changed_boundaries() {
+        let req = b"GET / HTTP/1.1\r\nUser-Agent: Secret\r\n\r\n";
+        let seq = u32::MAX - 30;
+        for count in [2, 8, 9] {
+            let mut stream = TcpStream::new();
+            let input = req.repeat(count);
+            let output = rewrite(&mut stream, seq, &input).unwrap();
+            assert_eq!(stream.history.back().unwrap().spans.len(), count);
+            let suffix = rewrite(&mut stream, seq.wrapping_add(31), &input[31..]).unwrap();
+            assert_eq!(suffix, output[31..]);
+        }
     }
 
     #[test]

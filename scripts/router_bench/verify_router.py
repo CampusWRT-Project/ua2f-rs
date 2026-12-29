@@ -58,20 +58,34 @@ def wait_core_ready(
     queue_start: int,
     attempts: int = 60,
     delay: float = 0.5,
+    ingress_iface: str | None = None,
 ) -> str:
     """Old queues and a transiently absent PID are not proof of a new start."""
+    if ingress_iface is not None and (
+        ingress_iface in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9._@-]{1,15}", ingress_iface)
+    ):
+        raise ValueError("invalid ingress interface")
     expected = set(range(queue_start, queue_start + queues))
     for _ in range(attempts):
         pids = remote('pidof uarf-core || true').split()
         if len(pids) == 1 and pids[0].isdigit() and pids[0] not in old_pids:
             pid = pids[0]
+            generation = f'cut -d " " -f 22 /proc/{pid}/stat 2>/dev/null || true'
+            start = remote(generation).strip()
             command = remote(f'cat /proc/{pid}/cmdline 2>/dev/null || true').split('\0')
             queue_rows = remote('cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true')
-            bound = {int(row.split()[0]) for row in queue_rows.splitlines() if row.split()}
+            bound = {int(row[0]) for line in queue_rows.splitlines()
+                     if (row := line.split()) and row[0].isdigit()}
             if (
                 Path(command[0]).name == "uarf-core"
                 and core_has_ebpf(command) == bool(ebpf)
                 and expected <= bound
+                and start.isdigit()
+                and (not ebpf or not ingress_iface or remote(
+                    f'. /etc/init.d/uarf; ebpf_tc_attached {ingress_iface} && echo attached || true'
+                ).strip() == 'attached')
+                and remote(generation).strip() == start
+                and remote('pidof uarf-core || true').split() == [pid]
             ):
                 return pid
         time.sleep(delay)
@@ -180,7 +194,7 @@ EOF''')
             old_pids = remote('pidof uarf-core || true').split()
             queues, queue_start = read_queue_config(remote)
             remote(f"set -e; uci set uarf.main.enabled=1; uci set uarf.main.verbose={int(args.verbose)}; uci set uarf.main.ebpf_enabled={ebpf}; uci set uarf.main.bypass_intranet=1; uci commit uarf; /etc/init.d/uarf restart")
-            wait_core_ready(remote, old_pids, ebpf, max(queues, 1), queue_start)
+            wait_core_ready(remote, old_pids, ebpf, max(queues, 1), queue_start, ingress_iface="br-lan")
             if ebpf:
                 link = remote('. /etc/init.d/uarf; ebpf_tc_attached br-lan && echo attached')
                 assert link == 'attached', link

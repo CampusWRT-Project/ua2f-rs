@@ -956,14 +956,14 @@ fn bypass_intranet_flag_only_skips_injection_for_intranet_destinations() {
 
 #[test]
 fn desync_reorder_budget_uses_strict_bounds_and_cli_clamp_maxima() {
-    let dfa = HttpStreamDfa::new();
+    let dfa = crate::cache::ReorderState::default();
     assert!(dfa.desync_reorder_budget_remaining(1500, 8));
     assert!(!dfa.desync_reorder_budget_remaining(0, 8));
     assert!(!dfa.desync_reorder_budget_remaining(1500, 0));
     assert!(!dfa.desync_reorder_budget_remaining(0, 0));
 
     // --desync-reorder-bytes is clamped to 1_048_576 by parse_args.
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     assert!(dfa.commit_desync_reorder(100, 1_048_575, 1_048_576, 8));
     assert!(dfa.desync_reorder_budget_remaining(1_048_576, 8));
     assert!(!dfa.commit_desync_reorder(200, 1, 1_048_576, 8));
@@ -972,7 +972,7 @@ fn desync_reorder_budget_uses_strict_bounds_and_cli_clamp_maxima() {
     assert!(dfa.desync_reorder_budget_remaining(1_048_577, 8));
 
     // --desync-reorder-packets is clamped to u8::MAX (255) by parse_args.
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     for i in 0..254u32 {
         assert!(
             dfa.commit_desync_reorder(i.wrapping_mul(10), 0, 1_048_576, 255),
@@ -986,7 +986,7 @@ fn desync_reorder_budget_uses_strict_bounds_and_cli_clamp_maxima() {
     assert!(!dfa.desync_reorder_budget_remaining(1_048_576, 255));
 
     // Default worker configuration: 8 packets / 1500 bytes.
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     for i in 0..7u32 {
         assert!(dfa.commit_desync_reorder(i, 0, 1500, 8));
     }
@@ -995,7 +995,7 @@ fn desync_reorder_budget_uses_strict_bounds_and_cli_clamp_maxima() {
 
 #[test]
 fn is_reordered_retransmit_handles_u32_sequence_wraparound() {
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     assert!(!dfa.is_reordered_retransmit(u32::MAX - 5));
     assert_eq!(dfa.reordered_seq_end, None);
 
@@ -1020,7 +1020,7 @@ fn is_reordered_retransmit_handles_u32_sequence_wraparound() {
 
     // Non-wrapping boundary: seq == end is the next in-order byte, not a
     // retransmit; seq == end - 1 overlaps the reordered range.
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     dfa.commit_desync_reorder(1000, 100, 1500, 8);
     assert_eq!(dfa.reordered_seq_end, Some(1100));
     assert!(dfa.is_reordered_retransmit(1000));
@@ -1031,7 +1031,7 @@ fn is_reordered_retransmit_handles_u32_sequence_wraparound() {
 
 #[test]
 fn desync_reorder_commit_saturates_counters_without_losing_exhaustion_at_cli_caps() {
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     for seq in 0..260u32 {
         dfa.commit_desync_reorder(seq, 0, u32::MAX, 300);
     }
@@ -1047,7 +1047,7 @@ fn desync_reorder_commit_saturates_counters_without_losing_exhaustion_at_cli_cap
     // limit, so only the byte budget can stop reordering.
     assert!(dfa.desync_reorder_budget_remaining(u32::MAX, 256));
 
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     assert!(!dfa.commit_desync_reorder(0, u32::MAX as usize, u32::MAX, 8));
     assert_eq!(dfa.desync_bytes, u32::MAX, "byte counter saturates");
 }
@@ -1075,7 +1075,7 @@ fn failed_reorder_send_or_truncate_does_not_pollute_budget_or_reordered_seq_end(
     )
     .is_none());
 
-    let mut dfa = HttpStreamDfa::new();
+    let mut dfa = crate::cache::ReorderState::default();
     assert!(dfa.desync_reorder_budget_remaining(1500, 8));
     assert_eq!(dfa.reordered_seq_end, None);
     assert_eq!((dfa.desync_pkts, dfa.desync_bytes), (0, 0));
@@ -1303,10 +1303,13 @@ fn ua_running_to_payload_end_aborts_split_without_committing_budget() {
     ];
 
     for request in cases {
-        let mut dfa = HttpStreamDfa::new();
+        let mut session = crate::cache::Session::default();
+        let stream = session
+            .http
+            .get_or_insert_with(crate::tcp_stream::TcpStream::new);
         let mut spans = SmallVec::new();
         assert_eq!(
-            dfa.feed(request, &mut spans),
+            stream.feed_segment(0, request, &mut spans).unwrap(),
             FlowVerdict::HttpKeepAlive,
             "incomplete trailer keeps the flow on the CPU path"
         );
@@ -1319,6 +1322,7 @@ fn ua_running_to_payload_end_aborts_split_without_committing_budget() {
             "no split point exists when the UA reaches the payload end"
         );
 
+        let dfa = session.reorder;
         assert_eq!(dfa.desync_pkts, 0);
         assert_eq!(dfa.desync_bytes, 0);
         assert_eq!(dfa.reordered_seq_end, None);
@@ -1603,4 +1607,87 @@ fn raw_injector_not_connected_contract_when_a_family_is_unavailable() {
             .expect_err("missing IPv6 raw socket must reject send");
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
+}
+
+#[test]
+fn no_ua_preserves_http_without_sampling_or_tracking_and_keeps_header_work() {
+    use crate::{
+        cache::SessionTable, config::parse_options, counter_value, netlink::NfqPacketView,
+        stats_export::UaSampleTable, worker::Worker, RuntimeStats,
+    };
+    use std::sync::Arc;
+
+    let payload = b"GET / HTTP/1.1\r\nUser-Agent: Secret\r\n\r\n";
+    for no_ua in [false, true] {
+        let mut args = vec!["--no-bypass-intranet".into(), "--ttl".into(), "52".into()];
+        if no_ua {
+            args.extend(["--no-ua".into(), "--ua".into(), "Template".into()]);
+        }
+        let cfg = parse_options(&args);
+        assert_eq!(cfg.no_ua, no_ua);
+        let sessions = Arc::new(SessionTable::new());
+        let stats = Arc::new(RuntimeStats::new());
+        let samples = Arc::new(UaSampleTable::new());
+        let mut handle = Worker {
+            queue_num: 0,
+            cfg,
+            sessions: Arc::clone(&sessions),
+            stats: Arc::clone(&stats),
+            ua_samples: Some(Arc::clone(&samples)),
+        }
+        .packet_handler();
+        let mut packet = tcp_ack_v4(payload, 0x4000);
+        let view = NfqPacketView {
+            packet_id: 1,
+            ct_id: Some(7),
+            ct_mark: 0,
+            skb_mark: 0,
+            payload_range: Some((0, packet.len())),
+            original_len: None,
+        };
+        let (drop, mark, len) = handle(&mut packet, view);
+        assert!(!drop);
+        assert_eq!(packet[8], 52);
+        assert_eq!(len, Some(packet.len()));
+        assert_eq!(mark, (!no_ua).then_some(44));
+        assert_eq!(&packet[40..] == payload, no_ua);
+        assert_eq!(counter_value(&stats.ua_rewritten), u64::from(!no_ua));
+        assert_eq!(samples.snapshot().len(), usize::from(!no_ua));
+        assert_eq!(sessions.len(), usize::from(!no_ua));
+    }
+}
+
+#[test]
+fn no_ua_preserves_syn_normalization_without_opening_http_sessions() {
+    use crate::{
+        cache::SessionTable, config::parse_options, netlink::NfqPacketView, worker::Worker,
+        RuntimeStats,
+    };
+    use std::sync::Arc;
+    let cfg = parse_options(&["--no-ua".into(), "--tcp-win".into(), "8192".into()]);
+    let sessions = Arc::new(SessionTable::new());
+    let mut handle = Worker {
+        queue_num: 0,
+        cfg,
+        sessions: Arc::clone(&sessions),
+        stats: Arc::new(RuntimeStats::new()),
+        ua_samples: None,
+    }
+    .packet_handler();
+    let payload = b"GET / HTTP/1.1\r\nUser-Agent: Original\r\n\r\n";
+    let tcp = tcp_segment(50000, 80, 1000, 0, 0x02, 64240, &[], payload);
+    let mut pkt = ipv4_packet(SRC_V4, DST_V4, 6, 0x4000, 0x1234, &tcp);
+    set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
+    let view = NfqPacketView {
+        packet_id: 1,
+        ct_id: None,
+        ct_mark: 44,
+        skb_mark: 0,
+        payload_range: Some((0, pkt.len())),
+        original_len: None,
+    };
+    assert_eq!(handle(&mut pkt, view), (false, None, Some(pkt.len())));
+    assert_eq!(&pkt[34..36], &8192u16.to_be_bytes());
+    assert_eq!(&pkt[40..], payload);
+    assert_eq!(sessions.len(), 0);
 }

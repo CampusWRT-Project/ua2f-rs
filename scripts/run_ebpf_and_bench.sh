@@ -3,8 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/uarf-core"
+LOG_DIR="$(mktemp -d)"
+export TMPDIR="$LOG_DIR"
 EBPF_OBJ="$ROOT/uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf"
-BIN="$ROOT/target/release/uarf-core"
 SRV_PID=""
 UARF_PID=""
 
@@ -20,6 +22,7 @@ cleanup() {
     SRV_PID=""
   fi
   bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
+  rm -rf "$LOG_DIR"
 }
 trap cleanup EXIT
 
@@ -30,11 +33,10 @@ bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
 bash "$ROOT/scripts/lab_netns.sh" up
 ip netns exec ns_router nft -f "$ROOT/scripts/lab_nftables.nft"
 
-ip netns exec ns_server python3 "$ROOT/scripts/echo_server.py" 8080 >/tmp/uarf_echo_ebpf.log 2>&1 &
+ip netns exec ns_server python3 "$ROOT/scripts/echo_server.py" 8080 >"$LOG_DIR/uarf_echo_ebpf.log" 2>&1 &
 SRV_PID=$!
-ip netns exec ns_router "$BIN" --ebpf "$EBPF_OBJ" --ebpf-iface lan0 --ebpf-dir ingress -v >/tmp/uarf_ebpf_e2e.log 2>&1 &
+ip netns exec ns_router "$BIN" --no-bypass-intranet --ebpf "$EBPF_OBJ" --ebpf-iface lan0 --ebpf-dir ingress -v >"$LOG_DIR"/uarf_ebpf_e2e.log 2>&1 &
 UARF_PID=$!
-sleep 0.6
 
 python3 "$ROOT/scripts/verify_e2e.py" "$UARF_PID"
 
@@ -48,7 +50,7 @@ kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
 echo "--- uarf-core log (eBPF + NFQ) ---"
-cat /tmp/uarf_ebpf_e2e.log
+cat "$LOG_DIR"/uarf_ebpf_e2e.log
 
 run_bench_mode() {
   local label="$1"
@@ -61,11 +63,11 @@ run_bench_mode() {
   bash "$ROOT/scripts/lab_netns.sh" up
   ip netns exec ns_router nft -f "$ROOT/scripts/lab_nftables.nft"
 
-  ip netns exec ns_server python3 "$ROOT/scripts/benchmark_tc06.py" server 8080 >/tmp/uarf_bench_srv.log 2>&1 &
+  ip netns exec ns_server python3 "$ROOT/scripts/benchmark_tc06.py" server 8080 >"$LOG_DIR/uarf_bench_srv.log" 2>&1 &
   SRV_PID=$!
-  ip netns exec ns_router "$BIN" "$@" >/tmp/uarf_bench_core.log 2>&1 &
+  ip netns exec ns_router "$BIN" --no-bypass-intranet "$@" >"$LOG_DIR/uarf_bench_core.log" 2>&1 &
   UARF_PID=$!
-  sleep 0.6
+  python3 "$ROOT/scripts/verify_e2e.py" --ready
 
   echo -n "  [1 KiB]  "
   ip netns exec ns_client python3 "$ROOT/scripts/benchmark_tc06.py" client 10.10.2.2 8080 /1k 128 20
@@ -80,7 +82,7 @@ run_bench_mode() {
   kill -TERM "$SRV_PID" 2>/dev/null || true
   wait "$SRV_PID" 2>/dev/null || true
   SRV_PID=""
-  cat /tmp/uarf_bench_core.log
+  cat "$LOG_DIR/uarf_bench_core.log"
 }
 
 run_bench_mode "Pure NFQUEUE (Stage 1)"

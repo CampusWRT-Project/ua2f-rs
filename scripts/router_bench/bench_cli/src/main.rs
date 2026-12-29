@@ -100,28 +100,52 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pat = format!("\"{}\":\"", key);
     let idx = json.find(&pat)? + pat.len();
-    let bytes = json[idx..].as_bytes();
-    let mut out = String::new();
+    let bytes = &json.as_bytes()[idx..];
+    let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                other => out.push(other as char),
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                other => out.push(other),
             }
             i += 2;
         } else if bytes[i] == b'"' {
-            return Some(out);
+            return String::from_utf8(out).ok();
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
     }
     None
+}
+
+// The paired server emits one fixed schema. Reject truncated, duplicate or
+// inconsistent fields instead of treating a failed control request as zeros.
+fn parse_stats(body: &str, requests: u64, received: u64) -> io::Result<(u64, u64, u64, String)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid or incomplete /__stats");
+    let number = |key| extract_json_u64(body, key).ok_or_else(invalid);
+    let total = number("total")?;
+    let rewritten = number("rewritten_f")?;
+    let leaked = number("leaked")?;
+    let bytes = number("bytes_out")?;
+    let ua = extract_json_string(body, "last_ua").ok_or_else(invalid)?;
+    let expected = format!(
+        r#"{{"total":{total},"rewritten_f":{rewritten},"leaked":{leaked},"bytes_out":{bytes},"last_ua":"{}"}}"#,
+        json_escape(&ua)
+    );
+    if body.trim() != expected
+        || total != requests
+        || rewritten.checked_add(leaked) != Some(total)
+        || bytes != received
+    {
+        return Err(invalid());
+    }
+    Ok((total, rewritten, leaked, ua))
 }
 
 fn json_escape(s: &str) -> String {
@@ -141,17 +165,15 @@ fn json_escape(s: &str) -> String {
 }
 
 fn do_one_request(
-    mode: Mode,
+    cfg: &Config,
     addr: SocketAddr,
     host_hdr: &str,
-    path_base: &str,
-    ua_prefix: &str,
     split_delay: Duration,
-    timeout: Duration,
     req_id: usize,
     conn_slot: &mut Option<ConnReader>,
 ) -> io::Result<(u64, u64)> {
-    match mode {
+    let (path_base, ua_prefix, timeout) = (&cfg.path, &cfg.ua_prefix, cfg.timeout);
+    match cfg.mode {
         Mode::KeepAlive => {
             let req = format!(
                 "GET {}/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n",
@@ -166,16 +188,13 @@ fn do_one_request(
                 *conn_slot = None;
                 return Err(e);
             }
-            match conn.read_http_response() {
+            match conn.read_http_response(path_base) {
                 Ok((status, recv, server_close)) => {
                     if server_close {
                         *conn_slot = None;
                     }
                     if status != 200 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("http status {}", status),
-                        ));
+                        return Err(io::Error::other(format!("http status {status}")));
                     }
                     Ok((sent, recv))
                 }
@@ -210,16 +229,13 @@ fn do_one_request(
                 *conn_slot = None;
                 return Err(e);
             }
-            match conn.read_http_response() {
+            match conn.read_http_response(path_base) {
                 Ok((status, recv, server_close)) => {
                     if server_close {
                         *conn_slot = None;
                     }
                     if status != 200 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("http status {}", status),
-                        ));
+                        return Err(io::Error::other(format!("http status {status}")));
                     }
                     Ok((sent, recv))
                 }
@@ -237,12 +253,9 @@ fn do_one_request(
             );
             let sent = req.len() as u64;
             conn.stream.write_all(req.as_bytes())?;
-            let (status, recv, _) = conn.read_http_response()?;
+            let (status, recv, _) = conn.read_http_response(path_base)?;
             if status != 200 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("http status {}", status),
-                ));
+                return Err(io::Error::other(format!("http status {status}")));
             }
             Ok((sent, recv))
         }
@@ -431,23 +444,17 @@ fn main() -> io::Result<()> {
             let mut conn_slot: Option<ConnReader> = None;
             let split_delay = Duration::from_micros(cfg.split_delay_us);
 
+            let mut errors = 0;
             // Warmup phase
             loop {
                 let id = warmup_counter.fetch_add(1, Ordering::Relaxed);
                 if id >= cfg.warmup {
                     break;
                 }
-                if let Err(err) = do_one_request(
-                    cfg.mode,
-                    addr,
-                    &host_hdr,
-                    &cfg.path,
-                    &cfg.ua_prefix,
-                    split_delay,
-                    cfg.timeout,
-                    id,
-                    &mut conn_slot,
-                ) {
+                if let Err(err) =
+                    do_one_request(&cfg, addr, &host_hdr, split_delay, id, &mut conn_slot)
+                {
+                    errors += 1;
                     eprintln!("warmup request failed: {err}");
                 }
             }
@@ -459,7 +466,6 @@ fn main() -> io::Result<()> {
             let est = (cfg.requests / cfg.concurrency) + 16;
             let mut lats = Vec::with_capacity(est);
             let mut ok: u64 = 0;
-            let mut errors: u64 = 0;
             let mut bytes_sent: u64 = 0;
             let mut bytes_recv: u64 = 0;
 
@@ -470,13 +476,10 @@ fn main() -> io::Result<()> {
                 }
                 let t0 = Instant::now();
                 match do_one_request(
-                    cfg.mode,
+                    &cfg,
                     addr,
                     &host_hdr,
-                    &cfg.path,
-                    &cfg.ua_prefix,
                     split_delay,
-                    cfg.timeout,
                     cfg.warmup + id,
                     &mut conn_slot,
                 ) {
@@ -511,8 +514,12 @@ fn main() -> io::Result<()> {
 
     // Reset server stats between warmup and timed phase
     if cfg.stats_enabled {
-        if let Err(e) = http_get_body(addr, &host_hdr, "/__reset", cfg.timeout) {
-            eprintln!("warning: /__reset failed: {}", e);
+        let reset = http_get_body(addr, &host_hdr, "/__reset", cfg.timeout)?;
+        if reset.trim() != r#"{"ok":true}"# {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "server reset failed",
+            ));
         }
     }
 
@@ -562,18 +569,8 @@ fn main() -> io::Result<()> {
     let mbps = ((total_sent + total_recv) as f64 * 8.0) / duration_sec / 1_000_000.0;
 
     let (srv_total, srv_rewritten_f, srv_leaked, srv_last_ua) = if cfg.stats_enabled {
-        match http_get_body(addr, &host_hdr, "/__stats", cfg.timeout) {
-            Ok(body) => (
-                extract_json_u64(&body, "total").unwrap_or(0),
-                extract_json_u64(&body, "rewritten_f").unwrap_or(0),
-                extract_json_u64(&body, "leaked").unwrap_or(0),
-                extract_json_string(&body, "last_ua").unwrap_or_default(),
-            ),
-            Err(e) => {
-                eprintln!("warning: /__stats failed: {}", e);
-                (0, 0, 0, String::new())
-            }
-        }
+        let body = http_get_body(addr, &host_hdr, "/__stats", cfg.timeout)?;
+        parse_stats(&body, cfg.requests as u64, total_recv)?
     } else {
         (0, 0, 0, String::new())
     };
@@ -638,8 +635,33 @@ fn main() -> io::Result<()> {
         );
     }
 
-    if total_ok == 0 {
-        std::process::exit(1);
+    if total_ok != cfg.requests as u64 || total_errors != 0 {
+        return Err(io::Error::other(format!(
+            "incomplete run: {total_ok} successes, {total_errors} errors"
+        )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_must_account_for_all_completed_requests_and_bytes() {
+        let body = r#"{"total":2,"rewritten_f":1,"leaked":1,"bytes_out":123,"last_ua":"A\"B"}"#;
+        assert_eq!(parse_stats(body, 2, 123).unwrap().3, "A\"B");
+        assert!(parse_stats(body, 3, 123).is_err());
+        assert!(parse_stats(body, 2, 124).is_err());
+        for invalid in [
+            String::new(),
+            "{}".into(),
+            body[..body.len() - 1].into(),
+            body.replace("leaked", "other"),
+            body.replace(":1,", ":2,"),
+            body.replace(":2,", ":2.5,"),
+        ] {
+            assert!(parse_stats(&invalid, 2, 123).is_err());
+        }
+    }
 }

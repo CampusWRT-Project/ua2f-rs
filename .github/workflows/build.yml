@@ -25,6 +25,8 @@ env:
   EBPF_TOOLCHAIN: nightly-2025-12-01
   NIGHTLY_TOOLCHAIN: nightly-2025-12-01
   BPF_LINKER_VERSION: v0.13.0
+  BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+  OPENWRT_MIPS_SHA256: bb08478a46869009a2a8b85f88e266cc6b6d3ccefc34de61907ead2a986e08c9
   OPENWRT_MIPS_TOOLCHAIN_URL: https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt7621/openwrt-toolchain-23.05.5-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz
 
 jobs:
@@ -63,12 +65,18 @@ jobs:
           node --test scripts/test_luci.js
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/router_bench/test_verify_readiness.py
           bash scripts/test_package_release.sh
+          bash scripts/router_bench/test_lifecycle.sh
+          cargo test --locked --manifest-path scripts/router_bench/bench_cli/Cargo.toml
+          cargo test --locked --manifest-path scripts/router_bench/bench_srv/Cargo.toml
+          python3 scripts/verify_ebpf.py openwrt/uarf/files/uarf-ebpf
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
         run: |
           TMP_BPF="$(mktemp -d)"
           curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
-            | tar --zstd -xf - -C "$TMP_BPF"
+            -o "$TMP_BPF/linker.tar.zst"
+          echo "$BPF_LINKER_SHA256  $TMP_BPF/linker.tar.zst" | sha256sum --check --strict -
+          tar --zstd -xf "$TMP_BPF/linker.tar.zst" -C "$TMP_BPF"
           BPF_BIN="$(find "$TMP_BPF" -name bpf-linker \( -type f -o -type l \) | head -n 1)"
           test -n "$BPF_BIN"
           install -Dm755 "$BPF_BIN" "$HOME/.local/bin/bpf-linker"
@@ -166,24 +174,27 @@ jobs:
         id: mips-tc-cache
         uses: actions/cache@v6
         with:
-          path: /tmp/openwrt-mipsel-tc
-          key: openwrt-23.05.5-ramips-mt7621-musl-v2
+          path: /tmp/openwrt-mipsel.tar.xz
+          key: openwrt-archive-${{ env.OPENWRT_MIPS_SHA256 }}
 
       - name: Set up OpenWrt mipsel soft-float musl toolchain
         if: matrix.target == 'mipsel-unknown-linux-musl'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xz-utils file binutils
-          if [ ! -x /tmp/openwrt-mipsel-tc/bin/mipsel-openwrt-linux-musl-gcc ]; then
-            rm -rf /tmp/openwrt-mipsel-tc /tmp/openwrt-mipsel-tc-raw
-            mkdir -p /tmp/openwrt-mipsel-tc-raw /tmp/openwrt-mipsel-tc
-            curl -fsSL "$OPENWRT_MIPS_TOOLCHAIN_URL" | tar -xJf - -C /tmp/openwrt-mipsel-tc-raw
-            GCC_BIN="$(find /tmp/openwrt-mipsel-tc-raw -path '*/bin/mipsel-openwrt-linux-musl-gcc' | head -n 1)"
-            test -n "$GCC_BIN"
-            TC_ROOT="$(dirname "$(dirname "$GCC_BIN")")"
-            cp -a "$TC_ROOT"/. /tmp/openwrt-mipsel-tc/
-            rm -rf /tmp/openwrt-mipsel-tc-raw
+          archive=/tmp/openwrt-mipsel.tar.xz
+          if [ ! -f "$archive" ]; then
+            curl -fsSL "$OPENWRT_MIPS_TOOLCHAIN_URL" -o "$archive"
           fi
+          echo "$OPENWRT_MIPS_SHA256  $archive" | sha256sum --check --strict -
+          raw="$(mktemp -d)"
+          tar -xJf "$archive" -C "$raw"
+          GCC_BIN="$(find "$raw" -path '*/bin/mipsel-openwrt-linux-musl-gcc' \( -type f -o -type l \) -print -quit)"
+          test -x "$GCC_BIN"
+          TC_ROOT="$(dirname "$(dirname "$GCC_BIN")")"
+          mkdir /tmp/openwrt-mipsel-tc
+          cp -a "$TC_ROOT"/. /tmp/openwrt-mipsel-tc/
+          rm -rf "$raw"
           LIBGCC_EH="$(/tmp/openwrt-mipsel-tc/bin/mipsel-openwrt-linux-musl-gcc -print-file-name=libgcc_eh.a)"
           ln -sf "$LIBGCC_EH" /tmp/openwrt-mipsel-tc/lib/libunwind.a
           echo "/tmp/openwrt-mipsel-tc/bin" >> "$GITHUB_PATH"
@@ -219,6 +230,7 @@ jobs:
         run: |
           EBPF_ARGS=()
           if [ "${{ matrix.ebpf }}" = "true" ]; then
+            python3 scripts/verify_ebpf.py ebpf-out/uarf-ebpf
             EBPF_ARGS=(--ebpf ebpf-out/uarf-ebpf)
           else
             EBPF_ARGS=(--no-ebpf)
@@ -233,6 +245,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --version "${{ steps.meta.outputs.version }}" \
             "${EBPF_ARGS[@]}" \
+            --bin "target/${{ matrix.target }}/release/uarf-core" \
             --dist-dir dist
           ls -lh dist/
 

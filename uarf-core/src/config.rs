@@ -26,6 +26,7 @@ pub(super) struct Config {
     pub(super) queue_start: u16,
     pub(super) queue_count: u16,
     pub(super) queue_maxlen: u32,
+    pub(super) no_ua: bool,
     pub(super) ua_template: Vec<u8>,
     pub(super) verbose: bool,
     pub(super) ebpf_obj: Option<String>,
@@ -38,7 +39,12 @@ pub(super) struct Config {
 }
 
 pub(super) fn parse_args() -> Config {
+    parse_options(&env::args().skip(1).collect::<Vec<_>>())
+}
+
+pub(super) fn parse_options(args: &[String]) -> Config {
     let mut cfg = Config {
+        no_ua: false,
         queue_start: DEFAULT_QUEUE_START,
         queue_count: DEFAULT_QUEUE_COUNT,
         queue_maxlen: 4096,
@@ -58,7 +64,6 @@ pub(super) fn parse_args() -> Config {
             ..Default::default()
         },
     };
-    let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -73,6 +78,10 @@ pub(super) fn parse_args() -> Config {
             "--maxlen" if i + 1 < args.len() => {
                 cfg.queue_maxlen = args[i + 1].parse().unwrap_or(4096);
                 i += 2;
+            }
+            "--no-ua" => {
+                cfg.no_ua = true;
+                i += 1;
             }
             "-f" | "--ua" if i + 1 < args.len() => {
                 cfg.ua_template = args[i + 1].as_bytes().to_vec();
@@ -181,6 +190,7 @@ pub(super) fn parse_args() -> Config {
                        -n, --queues <N>           Number of worker queues (default: 4)\n\
                        --maxlen <N>               NFQUEUE max length per queue (default: 4096)\n\
                        -f, --ua <STR>             Replacement UA string (default: repeat 'F')\n\
+                       --no-ua                    Disable HTTP parsing, UA rewriting and sampling\n\
                        --ebpf <PATH>              Path to compiled uarf-ebpf ELF object\n\
                        --ebpf-iface <IFACE>       Interface to attach eBPF TC hook (e.g. lan0 or wan0)\n\
                        --ebpf-dir <ingress|egress> TC hook direction (default: ingress)\n\

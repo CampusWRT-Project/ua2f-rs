@@ -194,9 +194,6 @@ pub struct HttpStreamDfa {
     chunk_rem: u64,
     /// Confirmed HTTP at least once on this connection.
     confirmed_http: bool,
-    pub reordered_seq_end: Option<u32>,
-    pub desync_pkts: u8,
-    pub desync_bytes: u32,
 }
 
 #[cfg(test)]
@@ -243,9 +240,6 @@ impl HttpStreamDfa {
             chunk_size_has_digit: false,
             chunk_rem: 0,
             confirmed_http: false,
-            reordered_seq_end: None,
-            desync_pkts: 0,
-            desync_bytes: 0,
         }
     }
 
@@ -274,36 +268,6 @@ impl HttpStreamDfa {
         self.chunk_size_acc = 0;
         self.chunk_size_has_digit = false;
         self.chunk_rem = 0;
-    }
-
-    /// Returns `true` while the per-connection desync reorder budget has room.
-    #[inline]
-    pub fn desync_reorder_budget_remaining(&self, max_bytes: u32, max_packets: u32) -> bool {
-        self.desync_bytes < max_bytes && (self.desync_pkts as u32) < max_packets
-    }
-
-    /// Returns `true` when `seq` starts before the end of the last reordered payload.
-    #[inline]
-    pub fn is_reordered_retransmit(&self, seq: u32) -> bool {
-        self.reordered_seq_end
-            .is_some_and(|end| (seq.wrapping_sub(end) as i32) < 0)
-    }
-
-    /// Commits one successfully sent/reordered packet and reports whether budget remains.
-    ///
-    /// Callers must only invoke this after both the raw second-half send and the local
-    /// first-half truncation succeeded, so failed sends never consume reorder budget.
-    pub fn commit_desync_reorder(
-        &mut self,
-        seq: u32,
-        payload_len: usize,
-        max_bytes: u32,
-        max_packets: u32,
-    ) -> bool {
-        self.desync_pkts = self.desync_pkts.saturating_add(1);
-        self.desync_bytes = self.desync_bytes.saturating_add(payload_len as u32);
-        self.reordered_seq_end = Some(seq.wrapping_add(payload_len as u32));
-        self.desync_reorder_budget_remaining(max_bytes, max_packets)
     }
 
     fn push_req_tail(&mut self, b: u8) {

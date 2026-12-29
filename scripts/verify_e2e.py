@@ -2,7 +2,7 @@
 """Automated 3-netns E2E verification suite for uarf (TC-01 through TC-05 + RSS check)."""
 import os
 import re
-import socket
+import tempfile
 import subprocess
 import sys
 import time
@@ -21,31 +21,64 @@ def get_conntrack() -> str:
     return run_ns("ns_router", ["conntrack", "-L"], check=False).stdout
 
 
-def get_nft_ruleset() -> str:
-    """Reads the active router ruleset."""
-    return run_ns("ns_router", ["nft", "list", "ruleset"], check=False).stdout
+def lab_flow(line: str, sport: int, dport: int) -> bool:
+    """Match the original tuple before conntrack's translated reply tuple."""
+    original = re.search(r"\bsrc=\S+ dst=\S+ sport=\d+ dport=\d+\b", line)
+    return bool(original and original.group() == (
+        f"src=10.10.1.2 dst=10.10.2.2 sport={sport} dport={dport}"
+    ) and line.split()[0] == "tcp")
+
+
+def low_mark(line: str) -> int:
+    mark = re.search(r"\bmark=(0x[\da-fA-F]+|\d+)\b", line)
+    return (int(mark[1], 0) & 0x000fffff) if mark else -1
+
+
+def active_http(sport: int) -> str | None:
+    for line in get_conntrack().splitlines():
+        if lab_flow(line, sport, 8080) and "ESTABLISHED" in line:
+            assert "[OFFLOAD]" not in line and "[HW_OFFLOAD]" not in line, line
+            if low_mark(line) == 44:
+                return line
+    return None
+
+
+def wait_lab(bypass: bool = False) -> None:
+    """Wait for an actual HTTP response from the private test server."""
+    for _ in range(60):
+        reply = run_ns("ns_client", [
+            "curl", "-fsS", "--max-time", "1", "-A", "LabProbe",
+            "http://10.10.2.2:8080/1k",
+        ], check=False)
+        if reply.returncode == 0:
+            if bypass:
+                assert reply.stdout.strip() == "UA=LabProbe", reply.stdout
+                print("[PASS] Private destination bypass kept the original UA")
+            return
+        time.sleep(0.1)
+    raise AssertionError("lab HTTP server or NFQUEUE workers not ready")
 
 
 def tc01_single_http():
     print("=== TC-01: Standard single-packet HTTP + checksum check ===")
     ua = "Mozilla/5.0 TestAgent/1.0"
-    pcap = "/tmp/uarf_tc01.pcap"
-    if os.path.exists(pcap):
-        os.remove(pcap)
-
-    tcpdump = subprocess.Popen(
-        ["ip", "netns", "exec", "ns_server", "tcpdump", "-nn", "-i", "s-eth0", "-w", pcap, "tcp", "port", "8080"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    time.sleep(0.3)
-    try:
-        res = run_ns("ns_client", ["curl", "-sS", "-A", ua, "http://10.10.2.2:8080/"])
-        out = res.stdout.strip()
-    finally:
-        time.sleep(0.2)
-        tcpdump.terminate()
-        tcpdump.wait(timeout=5)
+    pcap = os.path.join(tempfile.gettempdir(), "uarf_tc01.pcap")
+    # The capture process may drop privileges. Open the private output in
+    # the parent and request immediate delivery for short loopback transfers.
+    with open(pcap, "wb") as output:
+        tcpdump = subprocess.Popen(
+            ["ip", "netns", "exec", "ns_server", "tcpdump", "--immediate-mode",
+             "-U", "-nn", "-i", "s-eth0", "-w", "-", "tcp", "port", "8080"],
+            stdout=output,
+        )
+        try:
+            time.sleep(0.3)
+            res = run_ns("ns_client", ["curl", "-fsS", "-A", ua, "http://10.10.2.2:8080/"])
+            out = res.stdout.strip()
+        finally:
+            time.sleep(0.2)
+            tcpdump.terminate()
+            tcpdump.wait(timeout=5)
 
     expected = "UA=" + ("F" * len(ua))
     assert out == expected, f"TC-01 failed: got {out!r}, expected {expected!r}"
@@ -71,8 +104,13 @@ def tc02_keepalive():
     print("=== TC-02: HTTP Keep-Alive 10 consecutive requests (mark=44, no [OFFLOAD]) ===")
     client_code = r"""
 import socket
-import time
+import sys
 s = socket.create_connection(("10.10.2.2", 8080), timeout=10)
+def receive():
+    chunk = s.recv(4096)
+    if not chunk:
+        raise EOFError("TC-02 premature EOF")
+    return chunk
 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 for i in range(10):
     ua = f"KeepAliveAgent-{i:02d}-Secret"
@@ -80,38 +118,34 @@ for i in range(10):
     s.sendall(req)
     data = b""
     while b"\r\n\r\n" not in data:
-        data += s.recv(4096)
+        data += receive()
     hdr, body = data.split(b"\r\n\r\n", 1)
     cl = 0
     for line in hdr.decode().splitlines():
         if line.lower().startswith("content-length:"):
             cl = int(line.split(":", 1)[1].strip())
     while len(body) < cl:
-        body += s.recv(4096)
+        body += receive()
     got = body.decode().strip()
     exp = "UA=" + ("F" * len(ua))
     assert got == exp, f"req {i}: got {got!r}, expected {exp!r}"
-# Hold socket briefly so conntrack inspection sees active connection
-time.sleep(0.6)
+# Keep the exact tested connection alive until the parent checks its mark.
+print(s.getsockname()[1], flush=True)
+sys.stdin.readline()
 s.close()
-print("ALL_10_OK")
 """
-    p = subprocess.Popen(
+    with subprocess.Popen(
         ["ip", "netns", "exec", "ns_client", "python3", "-c", client_code],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(0.35)
-    ct = get_conntrack()
-    stdout, stderr = p.communicate(timeout=15)
-    assert p.returncode == 0 and "ALL_10_OK" in stdout, f"TC-02 client failed: {stdout} {stderr}"
-
-    matching = [line for line in ct.splitlines() if "dport=8080" in line and "ESTABLISHED" in line]
-    assert matching, f"TC-02 failed: no ESTABLISHED 8080 flow seen in conntrack:\n{ct}"
-    line = matching[0]
-    assert "mark=44" in line, f"TC-02 failed: expected mark=44 in {line!r}"
-    assert "[OFFLOAD]" not in line, f"TC-02 failed: Keep-Alive flow was offloaded: {line!r}"
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as client:
+        try:
+            port = client.stdout.readline().strip()
+            assert port.isdigit(), "TC-02 client failed before finishing all 10 requests"
+            line = active_http(int(port))
+            assert line, f"TC-02 missing HTTP mark 44 on source port {port}"
+        finally:
+            client.communicate(input="done\n", timeout=15)
+        assert client.returncode == 0, f"TC-02 client exited {client.returncode}"
     print(f"  [PASS] 10/10 Keep-Alive UAs rewritten; conntrack: {line.strip()}")
 
 
@@ -154,7 +188,7 @@ def tc04_non_http_offload():
     time.sleep(0.4)
     try:
         iperf_cli = subprocess.Popen(
-            ["ip", "netns", "exec", "ns_client", "iperf3", "-c", "10.10.2.2", "-p", "8081", "-t", "3"],
+            ["ip", "netns", "exec", "ns_client", "iperf3", "-c", "10.10.2.2", "-p", "8081", "--cport", "21004", "-t", "3"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -164,7 +198,7 @@ def tc04_non_http_offload():
             time.sleep(0.2)
             ct = get_conntrack()
             for line in ct.splitlines():
-                if "dport=8081" in line and "mark=43" in line and "[OFFLOAD]" in line:
+                if lab_flow(line, 21004, 8081) and low_mark(line) == 43 and "[OFFLOAD]" in line:
                     seen_offload = line.strip()
                     break
             if seen_offload:
@@ -182,14 +216,14 @@ def tc04_non_http_offload():
         iperf_srv.wait(timeout=5)
 
 
-def tc05_connection_close_offload():
-    print("=== TC-05: Connection: close download -> UA rewritten + mark=45 + [OFFLOAD] ===")
+def tc05_connection_close():
+    print("=== TC-05: Connection: close download, rewritten UA, mark 44, no offload ===")
     ua = "CurlDownloadAgent/9.9"
-    # Download 60 MiB so the flow lives long enough to observe [OFFLOAD] in conntrack
+    headers = os.path.join(tempfile.gettempdir(), "uarf_tc05_hdr.txt")
     p = subprocess.Popen(
         [
             "ip", "netns", "exec", "ns_client",
-            "curl", "-sS", "-D", "/tmp/uarf_tc05_hdr.txt",
+            "curl", "-fsS", "--local-port", "21005", "-D", headers,
             "-H", "Connection: close",
             "-A", ua,
             "-o", "/dev/null",
@@ -200,25 +234,26 @@ def tc05_connection_close_offload():
         stderr=subprocess.PIPE,
         text=True,
     )
-    seen_offload = None
-    for _ in range(20):
-        time.sleep(0.15)
-        ct = get_conntrack()
-        for line in ct.splitlines():
-            if "dport=8080" in line and "mark=45" in line and "[OFFLOAD]" in line:
-                seen_offload = line.strip()
+    observed = None
+    try:
+        for _ in range(20):
+            if p.poll() is not None:
                 break
-        if seen_offload:
-            break
-    out, err = p.communicate(timeout=30)
+            observed = active_http(21005) or observed
+            time.sleep(0.15)
+        out, err = p.communicate(timeout=30)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
     assert p.returncode == 0, f"TC-05 curl failed: {out} {err}"
 
-    with open("/tmp/uarf_tc05_hdr.txt", "r", encoding="utf-8") as f:
+    with open(headers, "r", encoding="utf-8") as f:
         hdrs = f.read()
     exp_hdr = "X-Received-UA: " + ("F" * len(ua))
     assert exp_hdr.lower() in hdrs.lower(), f"TC-05 failed: UA not rewritten in headers:\n{hdrs}"
-    assert seen_offload, f"TC-05 failed: never saw mark=45 + [OFFLOAD].\nconntrack:\n{get_conntrack()}"
-    print(f"  [PASS] Header verified ({exp_hdr}); conntrack: {seen_offload}")
+    assert observed, "TC-05 missing active mark 44 on the download connection"
+    print(f"  [PASS] Header verified ({exp_hdr}), conntrack: {observed}")
 
 
 def check_rss(pid: int) -> int:
@@ -235,12 +270,15 @@ def check_rss(pid: int) -> int:
 
 def main() -> None:
     """Runs all five network cases and the optional memory check."""
+    wait_lab("--bypass" in sys.argv)
+    if sys.argv[1:] in (["--bypass"], ["--ready"]):
+        return
     uarf_pid = int(sys.argv[1]) if len(sys.argv) > 1 else None
     tc01_single_http()
     tc02_keepalive()
     tc03_split_tcp_segments()
     tc04_non_http_offload()
-    tc05_connection_close_offload()
+    tc05_connection_close()
     if uarf_pid:
         check_rss(uarf_pid)
     print("\nALL E2E TESTS (TC-01 .. TC-05) PASSED!")

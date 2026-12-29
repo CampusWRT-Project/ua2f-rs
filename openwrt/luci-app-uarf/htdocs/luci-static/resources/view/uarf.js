@@ -9,18 +9,30 @@ const callServiceList = rpc.declare({
   object: 'service',
   method: 'list',
   params: ['name'],
-  expect: { '': {} }
+  reject: true
 });
 
 async function getServiceStatus() {
-  const services = await L.resolveDefault(callServiceList('uarf'), {});
-  const instances = services?.uarf?.instances || {};
-  return Object.values(instances).some(instance => instance?.running === true);
+  const services = await L.resolveDefault(callServiceList('uarf'), null);
+  if (!services || typeof services !== 'object') return 'unknown';
+  const instances = Object.values(services.uarf?.instances || {});
+  if (instances.some(instance => instance?.running === true)) return 'running';
+
+  const managed = await L.resolveDefault(callServiceList('campusguard'), null);
+  if (!managed || typeof managed !== 'object') return 'unknown';
+  const roles = Object.values(managed.campusguard?.instances || {});
+  // A running portal alone is not evidence of a managed UARF worker.
+  return roles.some(role => role?.running === true &&
+      role.command?.[0] === '/usr/bin/uarf-core') ? 'managed' : 'stopped';
 }
 
-function renderStatus(isRunning) {
-  const color = isRunning ? 'green' : 'red';
-  const state = isRunning ? _('RUNNING') : _('NOT RUNNING');
+function renderStatus(status) {
+  const [color, state] = {
+    running: ['green', _('RUNNING')],
+    stopped: ['red', _('NOT RUNNING')],
+    managed: ['green', _('MANAGED BY CAMPUSGUARD')],
+    unknown: ['inherit', _('STATUS UNAVAILABLE')],
+  }[status];
   return E('em', {}, [
     E('strong', {style: 'color:' + color}, 'UARF ' + state),
   ]);
@@ -59,9 +71,9 @@ return view.extend({
           }
           return;
         }
-        const running = await getServiceStatus();
+        const serviceStatus = await getServiceStatus();
         if (this._pollFn === update && document.body.contains(bar)) {
-          label.replaceChildren(renderStatus(running));
+          label.replaceChildren(renderStatus(serviceStatus));
         }
       };
       this._pollFn = update;

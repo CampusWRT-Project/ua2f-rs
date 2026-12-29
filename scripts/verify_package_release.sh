@@ -6,6 +6,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 TARGET=""
 VERSION=""
+BIN_PATH=""
+EBPF_PATH=""
 EXPECT_EBPF=1
 DIST_DIR="$ROOT/dist"
 
@@ -16,7 +18,8 @@ Usage: scripts/verify_package_release.sh --target <rust-triple> [options]
 Options:
   --target <TRIPLE>    Rust target triple (e.g. x86_64-unknown-linux-musl)
   --version <VER>      Package version (default: parsed from uarf-core/Cargo.toml)
-  --ebpf <PATH>        Expect uarf-ebpf object in archives (path ignored during archive check)
+  --bin <PATH>         Compare packaged daemon to this build
+  --ebpf <PATH>        Compare packaged object to this ELF
   --no-ebpf            Expect uarf-ebpf object to be omitted from archives
   --dist-dir <DIR>     Directory containing built packages (default: ./dist)
 EOF
@@ -33,7 +36,12 @@ while [ $# -gt 0 ]; do
       VERSION="${2:-}"
       shift 2
       ;;
+    --bin)
+      BIN_PATH="$2"
+      shift 2
+      ;;
     --ebpf)
+      EBPF_PATH="$2"
       EXPECT_EBPF=1
       shift 2
       ;;
@@ -97,12 +105,25 @@ case "$TARGET" in
     ;;
 esac
 
-assert_mode() {
+BIN_PATH="${BIN_PATH:-$ROOT/target/$TARGET/release/uarf-core}"
+EBPF_PATH="${EBPF_PATH:-$ROOT/uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf}"
+ASSETS="$ROOT/openwrt/uarf/files"
+
+assert_file() {
   local path="$1"
   local expected="$2"
   if [ ! -f "$path" ]; then
     echo "Error: missing expected file $path" >&2
     exit 1
+  fi
+  if [ "$#" -eq 3 ]; then
+    local source_digest package_digest
+    source_digest="$(sha256sum < "$3")"
+    package_digest="$(sha256sum < "$path")"
+    if [ "$source_digest" != "$package_digest" ]; then
+      echo "Error: SHA-256 mismatch for $path against $3" >&2
+      exit 1
+    fi
   fi
   local actual
   actual="$(stat -c '%a' "$path")"
@@ -127,10 +148,10 @@ mkdir -p "$TMP_WORK/tarball"
 tar -xzf "$TARBALL" -C "$TMP_WORK/tarball"
 
 BUNDLE_ROOT="$TMP_WORK/tarball/$BUNDLE_NAME"
-assert_mode "$BUNDLE_ROOT/uarf-core" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/uarf.init" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/95-uarf.hotplug" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/uarf.config" "644"
+assert_file "$BUNDLE_ROOT/uarf-core" "755" "$BIN_PATH"
+assert_file "$BUNDLE_ROOT/openwrt/uarf.init" "755" "$ASSETS/uarf.init"
+assert_file "$BUNDLE_ROOT/openwrt/95-uarf.hotplug" "755" "$ASSETS/95-uarf.hotplug"
+assert_file "$BUNDLE_ROOT/openwrt/uarf.config" "644" "$ASSETS/uarf.config"
 
 if [ -e "$BUNDLE_ROOT/openwrt/99-ua2f-offload.nft" ]; then
   echo "Error: obsolete 99-ua2f-offload.nft must not be packaged in $TARBALL" >&2
@@ -138,7 +159,7 @@ if [ -e "$BUNDLE_ROOT/openwrt/99-ua2f-offload.nft" ]; then
 fi
 
 if [ "$EXPECT_EBPF" -eq 1 ]; then
-  assert_mode "$BUNDLE_ROOT/uarf-ebpf" "644"
+  assert_file "$BUNDLE_ROOT/uarf-ebpf" "644" "$EBPF_PATH"
 else
   if [ -e "$BUNDLE_ROOT/uarf-ebpf" ]; then
     echo "Error: uarf-ebpf must be omitted from $TARBALL when eBPF is disabled" >&2
@@ -170,10 +191,10 @@ for arch in "${OPKG_ARCHS[@]}"; do
   fi
 
   tar -xzf "$IPK_WORK/outer/control.tar.gz" -C "$IPK_WORK/control"
-  assert_mode "$IPK_WORK/control/control" "644"
-  assert_mode "$IPK_WORK/control/conffiles" "644"
-  assert_mode "$IPK_WORK/control/postinst" "755"
-  assert_mode "$IPK_WORK/control/prerm" "755"
+  assert_file "$IPK_WORK/control/control" "644"
+  assert_file "$IPK_WORK/control/conffiles" "644"
+  assert_file "$IPK_WORK/control/postinst" "755"
+  assert_file "$IPK_WORK/control/prerm" "755"
   sh -n "$IPK_WORK/control/postinst"
   sh -n "$IPK_WORK/control/prerm"
 
@@ -199,13 +220,13 @@ for arch in "${OPKG_ARCHS[@]}"; do
   }
 
   tar -xzf "$IPK_WORK/outer/data.tar.gz" -C "$IPK_WORK/data"
-  assert_mode "$IPK_WORK/data/usr/bin/uarf-core" "755"
-  assert_mode "$IPK_WORK/data/etc/init.d/uarf" "755"
-  assert_mode "$IPK_WORK/data/etc/hotplug.d/iface/95-uarf" "755"
-  assert_mode "$IPK_WORK/data/etc/config/uarf" "644"
+  assert_file "$IPK_WORK/data/usr/bin/uarf-core" "755" "$BIN_PATH"
+  assert_file "$IPK_WORK/data/etc/init.d/uarf" "755" "$ASSETS/uarf.init"
+  assert_file "$IPK_WORK/data/etc/hotplug.d/iface/95-uarf" "755" "$ASSETS/95-uarf.hotplug"
+  assert_file "$IPK_WORK/data/etc/config/uarf" "644" "$ASSETS/uarf.config"
 
   if [ "$EXPECT_EBPF" -eq 1 ]; then
-    assert_mode "$IPK_WORK/data/usr/lib/uarf/uarf-ebpf" "644"
+    assert_file "$IPK_WORK/data/usr/lib/uarf/uarf-ebpf" "644" "$EBPF_PATH"
   else
     if [ -e "$IPK_WORK/data/usr/lib/uarf/uarf-ebpf" ]; then
       echo "Error: uarf-ebpf must be omitted from $IPK when eBPF is disabled" >&2

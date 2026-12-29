@@ -25,7 +25,6 @@ pub struct IpPacketInfo {
 pub struct TcpPacketInfo {
     pub dst_key: FlowKey,
     pub src_port: u16,
-    pub flow_hash: u32,
     pub tcp_offset: usize,
     pub payload_offset: usize,
     pub payload_len: usize,
@@ -33,10 +32,23 @@ pub struct TcpPacketInfo {
     pub tcp_flags: u8,
 }
 
+impl TcpPacketInfo {
+    pub fn connection_id(&self, ct_id: Option<u32>, packet: &[u8]) -> u32 {
+        ct_id.unwrap_or_else(|| {
+            let addresses = if self.dst_key.is_ipv6 != 0 {
+                &packet[8..40]
+            } else {
+                &packet[12..20]
+            };
+            hash_flow_bytes(addresses, &packet[self.tcp_offset..self.tcp_offset + 4])
+        })
+    }
+}
+
 #[inline]
-fn hash_flow_bytes(bytes: &[u8]) -> u32 {
+fn hash_flow_bytes(addresses: &[u8], ports: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for &b in bytes {
+    for &b in addresses.iter().chain(ports) {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
@@ -183,31 +195,17 @@ pub fn parse_tcp_from_ip(buf: &[u8], ip: IpPacketInfo) -> Option<TcpPacketInfo> 
     let payload_offset = tcp_offset + data_offset;
     let payload_len = ip.ip_end - payload_offset;
 
-    let (dst_key, flow_hash) = if ip.family == IpFamily::V6 {
+    let dst_key = if ip.family == IpFamily::V6 {
         let mut dst_ip = [0u8; 16];
         dst_ip.copy_from_slice(&buf[24..40]);
-        let mut tuple_bytes = [0u8; 36];
-        tuple_bytes[0..32].copy_from_slice(&buf[8..40]);
-        tuple_bytes[32..36].copy_from_slice(&buf[tcp_offset..tcp_offset + 4]);
-        (
-            FlowKey::ipv6(dst_ip, dst_port),
-            hash_flow_bytes(&tuple_bytes),
-        )
+        FlowKey::ipv6(dst_ip, dst_port)
     } else {
-        let dst_ip = [buf[16], buf[17], buf[18], buf[19]];
-        let mut tuple_bytes = [0u8; 12];
-        tuple_bytes[0..8].copy_from_slice(&buf[12..20]);
-        tuple_bytes[8..12].copy_from_slice(&buf[tcp_offset..tcp_offset + 4]);
-        (
-            FlowKey::ipv4(dst_ip, dst_port),
-            hash_flow_bytes(&tuple_bytes),
-        )
+        FlowKey::ipv4([buf[16], buf[17], buf[18], buf[19]], dst_port)
     };
 
     Some(TcpPacketInfo {
         dst_key,
         src_port,
-        flow_hash,
         tcp_offset,
         payload_offset,
         payload_len,
@@ -527,7 +525,8 @@ mod tests {
         assert_eq!(info.payload_len, 4);
         assert_eq!(info.seq, 0x1122_3344);
         assert_eq!(info.tcp_flags, 0x02);
-        assert_ne!(info.flow_hash, 0);
+        assert_ne!(info.connection_id(None, &tcp_pkt), 0);
+        assert_eq!(info.connection_id(Some(7), &[]), 7);
     }
 
     #[test]

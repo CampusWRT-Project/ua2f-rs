@@ -101,3 +101,37 @@ test('a late poll cannot update or remove a replacement view', async () => {
   await nextPoll();
   assert.equal(callbacks.size, 0);
 });
+
+test('RPC errors, stopped services and managed workers have distinct labels', async () => {
+  const denied = async () => { throw new Error('denied'); };
+  const services = command => ({campusguard: {instances: {
+    worker: {running: true, command: [command]},
+  }}});
+  for (const [list, expected] of [
+    [denied, 'STATUS UNAVAILABLE'],
+    [name => name === 'uarf' ? Promise.resolve({}) : denied(), 'STATUS UNAVAILABLE'],
+    [async () => ({}), 'NOT RUNNING'],
+    [async () => services('/lib/campusguard/portal_keepalive.sh'), 'NOT RUNNING'],
+    [async name => name === 'uarf' ? {} : services('/usr/bin/uarf-core'),
+      'MANAGED BY CAMPUSGUARD'],
+  ]) {
+    const {status, callbacks, attached} = loadForm(list);
+    const bar = status.render();
+    attached.add(bar);
+    const [poll] = callbacks;
+    await poll();
+    assert.equal(bar.children[0].children[0].children[0].children, 'UARF ' + expected);
+  }
+});
+
+test('all view strings have template and Simplified Chinese entries', () => {
+  const po = path.join(__dirname, '../openwrt/luci-app-uarf/po');
+  const template = fs.readFileSync(path.join(po, 'templates/uarf.pot'), 'utf8');
+  const chinese = fs.readFileSync(path.join(po, 'zh_Hans/uarf.po'), 'utf8');
+  const strings = new Set(Array.from(source.matchAll(/_\('([^']+)'\)/g), m => m[1]));
+  for (const text of strings) {
+    const id = 'msgid ' + JSON.stringify(text) + '\n';
+    assert.ok(template.includes(id), text);
+    assert.ok(chinese.includes(id) && /^msgstr ".+"/.test(chinese.split(id)[1]), text);
+  }
+});

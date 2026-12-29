@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/uarf-core"
+LOG_DIR="$(mktemp -d)"
+export TMPDIR="$LOG_DIR"
 SRV_PID=""
 UARF_PID=""
 
@@ -16,6 +19,7 @@ cleanup() {
     wait "$SRV_PID" 2>/dev/null || true
   fi
   bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
+  rm -rf "$LOG_DIR"
 }
 trap cleanup EXIT
 
@@ -23,11 +27,17 @@ bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
 bash "$ROOT/scripts/lab_netns.sh" up
 ip netns exec ns_router nft -f "$ROOT/scripts/lab_nftables.nft"
 
-ip netns exec ns_server python3 "$ROOT/scripts/echo_server.py" 8080 >/tmp/uarf_echo.log 2>&1 &
+ip netns exec ns_server python3 "$ROOT/scripts/echo_server.py" 8080 >"$LOG_DIR/uarf_echo.log" 2>&1 &
 SRV_PID=$!
-ip netns exec ns_router "$ROOT/target/release/uarf-core" -v >/tmp/uarf_core.log 2>&1 &
+# The lab server is in 10/8. Prove the normal bypass before opting into inspection.
+ip netns exec ns_router "$BIN" --bypass-intranet >"$LOG_DIR/bypass.log" 2>&1 &
 UARF_PID=$!
-sleep 0.5
+python3 "$ROOT/scripts/verify_e2e.py" --bypass
+kill -TERM "$UARF_PID"
+wait "$UARF_PID"
+UARF_PID=""
+ip netns exec ns_router "$BIN" --no-bypass-intranet -v >"$LOG_DIR/uarf_core.log" 2>&1 &
+UARF_PID=$!
 
 python3 "$ROOT/scripts/verify_e2e.py" "$UARF_PID"
 
@@ -40,4 +50,4 @@ wait "$UARF_PID" 2>/dev/null || true
 UARF_PID=""
 
 echo "=== uarf-core log ==="
-cat /tmp/uarf_core.log
+cat "$LOG_DIR/uarf_core.log"

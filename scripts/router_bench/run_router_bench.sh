@@ -148,10 +148,7 @@ rcp_to() {
     scp "${SSH_OPTS[@]}" "$1" "${ROUTER}:$2"
 }
 
-ROUTER_TOUCHED=0
-UCI_BACKUP_READY=0
 CLEANUP_DONE=0
-ORIG_BACKUP_FILE=""
 
 log() {
     printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"
@@ -219,8 +216,9 @@ wait_router_nfq_ready() {
                 found=1
             done
             [ \"\$found\" -eq 1 ] || exit 1
-            qcnt=\$(wc -l < /proc/net/netfilter/nfnetlink_queue 2>/dev/null || echo 0)
-            [ \"\$qcnt\" -ge 4 ]
+            awk '\$1 >= 10010 && \$1 <= 10013 { bound[\$1] = 1 }
+                END { exit !(bound[10010] && bound[10011] && bound[10012] && bound[10013]) }' \
+                /proc/net/netfilter/nfnetlink_queue
         "; then
             return 0
         fi
@@ -243,15 +241,14 @@ get_router_uarf_pids() {
 }
 
 ensure_bench_forward_rules() {
-    rsh "
-        for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-bench-allow/ {print \$NF}'); do
-            nft delete rule inet fw4 forward handle \"\$h\" 2>/dev/null || true
-        done
-        # A zone jump can reject the test veth before the final handle_reject.
-        # Put these narrowly scoped test-only accepts ahead of zone dispatch.
-        nft insert rule inet fw4 forward iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"uarf-bench-allow\"' &&
-        nft insert rule inet fw4 forward iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"uarf-bench-allow\"'
-    "
+    remove_forward_rules
+    # Apply both rules atomically and use a run-specific comment for cleanup.
+    owned_router "
+        nft -f - <<'NFT_EOF'
+insert rule inet fw4 forward iifname \"$LAN_IFACE\" oifname \"veth-wan\" accept comment \"uarf-bench-allow-${JOB##*.}\"
+insert rule inet fw4 forward iifname \"veth-wan\" oifname \"$LAN_IFACE\" ct state established,related accept comment \"uarf-bench-allow-${JOB##*.}\"
+NFT_EOF
+        touch '$JOB/forward'"
 }
 
 cleanup() {
@@ -262,55 +259,12 @@ cleanup() {
     CLEANUP_DONE=1
     set +e
 
-    if [ "$ROUTER_TOUCHED" -eq 1 ]; then
-        log "==> [CLEANUP] Restoring router state on $ROUTER..."
-        rsh "
-            if [ -f /tmp/ua_bench_srv.pid ]; then
-                kill \$(cat /tmp/ua_bench_srv.pid) 2>/dev/null || true
-            fi
-            if [ -f /tmp/ua_bench_iperf3.pid ]; then
-                kill \$(cat /tmp/ua_bench_iperf3.pid) 2>/dev/null || true
-            fi
-            for p in \$(ip netns pids ns_wan 2>/dev/null); do
-                kill -9 \"\$p\" 2>/dev/null || true
-            done
-            nft delete table inet uarf_bench_dnat 2>/dev/null || true
-            for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-bench-allow/ {print \$NF}'); do
-                nft delete rule inet fw4 forward handle \"\$h\" 2>/dev/null || true
-            done
-            ip netns del ns_wan 2>/dev/null || true
-            ip link del veth-wan 2>/dev/null || true
-            rm -f /tmp/ua_bench_srv /tmp/ua_bench_srv.pid /tmp/ua_bench_iperf3.pid /tmp/ua_bench_srv.log /tmp/ua_bench_iperf3.log
-        " || true
-
-        if [ "$UCI_BACKUP_READY" -eq 1 ]; then
-            local old_pids
-            old_pids="$(get_router_uarf_pids)"
-            if ! restore_router_config; then
-                exit 1
-            fi
-
-            local orig_en orig_ebpf
-            orig_en="$(rsh "uci -q get uarf.main.enabled || echo 0" 2>/dev/null || echo 0)"
-            orig_ebpf="$(rsh "uci -q get uarf.main.ebpf_enabled || echo 1" 2>/dev/null || echo 1)"
-            if [ "$orig_en" = "1" ] && [ "$orig_ebpf" = "1" ]; then
-                log "==> [CLEANUP] Waiting for restored uarf TCX attachment (up to 25s)..."
-                local attach_s
-                if attach_s="$(wait_router_tcx_attached "$old_pids" 25)"; then
-                    log "==> [CLEANUP] Restored uarf TCX attached cleanly in ${attach_s}s."
-                else
-                    log "WARNING: Restored uarf did not show TCX link within 25s; please verify on router."
-                fi
-            else
-                log "==> [CLEANUP] Restored original /etc/config/uarf (enabled=${orig_en}, ebpf_enabled=${orig_ebpf})."
-            fi
-        fi
-    fi
+    release_router || exit_status=1
 
     if [ "$USE_MUX" -eq 1 ] && [ -S "$SSH_CTL" ]; then
         ssh -O exit -o "ControlPath=$SSH_CTL" "$ROUTER" 2>/dev/null || true
     fi
-    return "$exit_status"
+    exit "$exit_status"
 }
 install_cleanup_traps
 
@@ -323,32 +277,16 @@ HAS_HOST_IPERF="$(command -v iperf3 >/dev/null 2>&1 && echo 1 || echo 0)"
 
 log "    Router: $ROUTER_UNAME (${ROUTER_CPUS} CPUs, ${ROUTER_MEM_KB} kB RAM)"
 
-backup_router_config
-
-log "==> Uploading static aarch64 bench_srv to router:/tmp/ua_bench_srv..."
-rcp_to "$BENCH_SRV_ARM" "/tmp/ua_bench_srv"
-rsh "chmod +x /tmp/ua_bench_srv"
+reserve_router
+log "==> Uploading static aarch64 bench_srv to $JOB..."
+rcp_to "$BENCH_SRV_ARM" "$JOB/server"
+owned_router 'chmod +x "$job/server"'
 
 log "==> Setting up isolated ns_wan (198.51.101.2) and DNAT table..."
-rsh "
-    if [ -f /tmp/ua_bench_srv.pid ]; then kill \$(cat /tmp/ua_bench_srv.pid) 2>/dev/null || true; fi
-    if [ -f /tmp/ua_bench_iperf3.pid ]; then kill \$(cat /tmp/ua_bench_iperf3.pid) 2>/dev/null || true; fi
-    for p in \$(ip netns pids ns_wan 2>/dev/null); do kill -9 \"\$p\" 2>/dev/null || true; done
-    nft delete table inet uarf_bench_dnat 2>/dev/null || true
-    ip netns del ns_wan 2>/dev/null || true
-    ip link del veth-wan 2>/dev/null || true
-
-    ip netns add ns_wan
-    ip link add veth-wan type veth peer name veth-srv
-    ip link set veth-srv netns ns_wan
-    ip -n ns_wan link set lo up
-    ip -n ns_wan addr add 198.51.101.2/24 dev veth-srv
-    ip -n ns_wan link set veth-srv up
-    ip -n ns_wan route add default via 198.51.101.1
-    ip addr add 198.51.101.1/24 dev veth-wan
-    ip link set veth-wan up
-
+create_router_links
+owned_router "
     nft -f - <<'NFT_EOF'
+create table inet uarf_bench_dnat
 table inet uarf_bench_dnat {
     chain prerouting {
         type nat hook prerouting priority dstnat - 5; policy accept;
@@ -364,14 +302,8 @@ table inet uarf_bench_dnat {
 }
 NFT_EOF
 
-    ip netns exec ns_wan /tmp/ua_bench_srv --listen 198.51.101.2:18080 --listen 198.51.101.2:443 >/tmp/ua_bench_srv.log 2>&1 &
-    echo \$! > /tmp/ua_bench_srv.pid
-
-    if command -v iperf3 >/dev/null 2>&1; then
-        ip netns exec ns_wan iperf3 -s -B 198.51.101.2 -p 5201 >/tmp/ua_bench_iperf3.log 2>&1 &
-        echo \$! > /tmp/ua_bench_iperf3.pid
-    fi
-"
+    touch '$JOB/table'"
+start_router_servers
 pause 0.5
 ensure_bench_forward_rules
 
@@ -415,8 +347,6 @@ PY_META
 configure_mode() {
     local mode="$1"
     local old_pids
-    old_pids="$(get_router_uarf_pids)"
-
     # Base UCI reset (clean deterministic values for every option)
     local uci_cmds="
 uci set uarf.main.custom_ua=''
@@ -494,11 +424,19 @@ uci set uarf.main.desync_ports='80,18080'
             ;;
     esac
 
-    rsh "
-        /etc/init.d/uarf stop >/dev/null 2>&1 || true
+    owned_router "
+        pending=\$(uci changes uarf)
+        [ -z \"\$pending\" ] && [ ! -e /tmp/campusguard/active_mode ] || exit 1
+        cmp -s /etc/config/uarf '$JOB/expected' || exit 1
+        touch '$JOB/changed'
+        if /etc/init.d/uarf running >/dev/null; then
+            /etc/init.d/uarf stop >/dev/null
+        fi
         sleep 1
-        ${uci_cmds}
+        uci() { command uci -P '$JOB/delta' \"\$@\"; }
+        $uci_cmds
         uci commit uarf
+        cp /etc/config/uarf '$JOB/expected'
     "
 
     local marker="UARF_BENCH_START_${mode}_$$_$(date +%s)"
@@ -509,29 +447,24 @@ uci set uarf.main.desync_ports='80,18080'
     CURRENT_EBPF_ATTACH_SEC="null"
 
     if [ "$mode" = "direct" ]; then
-        rsh "fw4 reload >/dev/null 2>&1 || true"
+        owned_router "fw4 reload >/dev/null"
         ensure_bench_forward_rules
         pause 0.5
         return 0
     fi
 
     old_pids="$(get_router_uarf_pids)"
-    rsh "/etc/init.d/uarf start"
+    owned_router "/etc/init.d/uarf start"
 
-    if [ "$mode" = "nfq_only" ]; then
-        if wait_router_nfq_ready "$old_pids" 12; then
-            log "    [${mode}] Pure NFQUEUE 4-queue workers ready."
-        else
-            log "WARNING: [${mode}] NFQUEUE workers not confirmed within 12s."
-        fi
-    else
+    if [ "$mode" != "nfq_only" ]; then
         local attach_s
         if attach_s="$(wait_router_tcx_attached "$old_pids" 25)"; then
             CURRENT_EBPF_ATTACHED="true"
             CURRENT_EBPF_ATTACH_SEC="$attach_s"
             log "    [${mode}] eBPF TCX attached on ${LAN_IFACE} (attach_type=46) in ${attach_s}s."
         else
-            log "WARNING: [${mode}] eBPF TCX NOT attached within 25s (possible verifier rejection / NFQ fallback)!"
+            log "ERROR: eBPF TCX ingress attachment missing on $LAN_IFACE"
+            return 1
         fi
         # Wait for post-start reconcile child (if any) to settle before running traffic
         rsh "
@@ -541,6 +474,11 @@ uci set uarf.main.desync_ports='80,18080'
                 i=\$((i + 1))
             done
         " || true
+    fi
+
+    if ! wait_router_nfq_ready "$old_pids" 25; then
+        log "ERROR: expected queues 10010-10013 not ready"
+        return 1
     fi
 
     ensure_bench_forward_rules
@@ -610,6 +548,17 @@ run_workload() {
     rss_kb="$(printf '%s\n' "$snap_after" | sed -n 's/^VM_RSS://p' | head -n1)"
     hwm_kb="$(printf '%s\n' "$snap_after" | sed -n 's/^VM_HWM://p' | head -n1)"
 
+    if [ "$want_proc" = 1 ]; then
+        # Compare both PID and /proc start time, including PID reuse.
+        local before_id after_id
+        before_id="$(awk 'NF >= 22 { print $1, $22 }' <<<"$b_proc")"
+        after_id="$(awk 'NF >= 22 { print $1, $22 }' <<<"$a_proc")"
+        if [ -z "$before_id" ] || [ "$before_id" != "$after_id" ]; then
+            log "ERROR: UARF worker generation changed during $wk_name"
+            return 1
+        fi
+    fi
+
     local cpu_json
     cpu_json="$(python3 "$RENDER_PY" calc-cpu \
         --before-stat "$b_stat" \
@@ -621,11 +570,15 @@ run_workload() {
         --rss-kb "$rss_kb" \
         --hwm-kb "$hwm_kb")"
 
-    python3 - "$out_json" "$cli_out" "$cpu_json" <<'PY_WK'
+    python3 - "$out_json" "$cli_out" "$cpu_json" "$mode" <<'PY_WK'
 import json, sys
 out_path, cli_s, cpu_s = sys.argv[1:4]
 cli = json.loads(cli_s)
 cpu = json.loads(cpu_s)
+stats = cli["server_stats"]
+expected = "leaked" if sys.argv[4] == "direct" else "rewritten_f"
+if not stats["enabled"] or stats[expected] != cli["requests"]:
+    raise SystemExit(f"unexpected UA counts in {sys.argv[4]}: {stats}")
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({"cli": cli, "cpu": cpu}, f, indent=2)
 lat = cli.get("latency_ms", {})
@@ -637,6 +590,12 @@ print(
     f"UA={srv.get('rewritten_f',0)}/{srv.get('total',0)} ({srv.get('ua_rewrite_pct',0):.1f}%)"
 )
 PY_WK
+}
+
+sample_offload() {
+    local flows
+    flows="$(rsh "conntrack -L -p tcp --orig-dst $ROUTER_IP --dport 15201 2>/dev/null")" || return 1
+    awk '/\[OFFLOAD\]|\[HW_OFFLOAD\]/ {count++} END {print count+0}' <<<"$flows"
 }
 
 run_iperf3() {
@@ -654,25 +613,25 @@ run_iperf3() {
     rm -f "$probe_file"
     (
         sleep 2
-        rsh "conntrack -L 2>/dev/null | grep -c OFFLOAD || true" > "$probe_file" 2>/dev/null || echo 0 > "$probe_file"
+        sample_offload > "$probe_file"
     ) &
     local probe_pid=$!
 
     local ipf_raw="$RAW_DIR/iperf3_${mode}.json"
     if ! timeout $((IPERF_TIME + 15)) iperf3 -c "$ROUTER_IP" -p 15201 -P 4 -t "$IPERF_TIME" -J > "$ipf_raw" 2>/dev/null; then
-        echo '{}' > "$ipf_raw"
+        wait "$probe_pid" || true
+        log "ERROR: iperf3 failed"
+        return 1
     fi
-    wait "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid"
     local post_offload mid_offload
-    mid_offload="$(tr -dc '0-9' < "$probe_file" 2>/dev/null || echo 0)"
-    [ -z "$mid_offload" ] && mid_offload=0
-    post_offload="$(rsh "conntrack -L 2>/dev/null | grep -c OFFLOAD || true" 2>/dev/null | tr -dc '0-9' || echo 0)"
-    [ -z "$post_offload" ] && post_offload=0
+    mid_offload="$(<"$probe_file")"
+    post_offload="$(sample_offload)"
 
     python3 - "$ipf_raw" "$out_json" "$mid_offload" "$post_offload" <<'PY_IPF'
 import json, sys
 raw_p, out_p, mid_s, post_s = sys.argv[1:5]
-mid, post = int(mid_s or 0), int(post_s or 0)
+mid, post = int(mid_s), int(post_s)
 mbps = None
 try:
     d = json.loads(open(raw_p, encoding="utf-8").read())
@@ -682,6 +641,8 @@ try:
         mbps = round(float(bps) / 1e6, 2)
 except Exception:
     pass
+if mbps is None:
+    raise SystemExit("missing iperf3 throughput")
 res = {
     "skipped": False,
     "mbps": mbps,
@@ -702,8 +663,8 @@ stop_and_capture_logs() {
     local parsed_out="$4"
 
     if [ "$mode" != "direct" ]; then
-        rsh "
-            /etc/init.d/uarf stop >/dev/null 2>&1 || true
+        owned_router "
+            /etc/init.d/uarf stop >/dev/null
             i=0
             while [ \"\$i\" -lt 20 ]; do
                 alive=0
@@ -715,7 +676,7 @@ stop_and_capture_logs() {
                 sleep 1
                 i=\$((i + 1))
             done
-        " || true
+        "
         pause 0.3
     fi
 

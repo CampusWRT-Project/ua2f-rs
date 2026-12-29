@@ -114,13 +114,8 @@ impl Stats {
         }
         self.bytes_out.fetch_add(bytes_written, Ordering::Relaxed);
 
-        // Avoid mutex contention on the hot path: always capture the very first
-        // request and any leaked UA; otherwise sample every 256th request via try_lock.
-        if prev == 0 || !all_f {
-            if let Ok(mut guard) = self.last_ua.lock() {
-                store_ua(&mut guard, ua);
-            }
-        } else if (prev & 0xff) == 0 {
+        // Use the same bounded sampling cadence for direct and rewritten UAs.
+        if prev < 2 || prev % 256 == 0 {
             if let Ok(mut guard) = self.last_ua.try_lock() {
                 store_ua(&mut guard, ua);
             }
@@ -456,9 +451,7 @@ fn handle_conn(
         };
 
         let keep_alive = !parsed.client_close;
-        let should_close: bool;
-
-        if path == b"/1k" || path.starts_with(b"/1k/") {
+        let should_close = if path == b"/1k" || path.starts_with(b"/1k/") {
             let payload = if keep_alive {
                 &resps.resp_1k_ka
             } else {
@@ -466,7 +459,7 @@ fn handle_conn(
             };
             stream.write_all(payload)?;
             stats.record(ua, payload.len() as u64);
-            should_close = !keep_alive;
+            !keep_alive
         } else if path == b"/64k" || path.starts_with(b"/64k/") {
             let payload = if keep_alive {
                 &resps.resp_64k_ka
@@ -475,7 +468,7 @@ fn handle_conn(
             };
             stream.write_all(payload)?;
             stats.record(ua, payload.len() as u64);
-            should_close = !keep_alive;
+            !keep_alive
         } else if path == b"/4m" || path.starts_with(b"/4m/") {
             stream.write_all(resps.hdr_4m_close)?;
             let mut total_out = resps.hdr_4m_close.len() as u64;
@@ -484,19 +477,19 @@ fn handle_conn(
                 total_out += CHUNK_64K_SIZE as u64;
             }
             stats.record(ua, total_out);
-            should_close = true;
+            true
         } else if path == b"/cps" || path.starts_with(b"/cps/") {
             stream.write_all(&resps.resp_cps_close)?;
             stats.record(ua, resps.resp_cps_close.len() as u64);
-            should_close = true;
+            true
         } else if path == b"/__stats" {
             let body = stats.snapshot_json();
             write_json_resp(&mut stream, &body, Connection::Close)?;
-            should_close = true;
+            true
         } else if path == b"/__reset" {
             stats.reset();
             write_json_resp(&mut stream, "{\"ok\":true}", Connection::Close)?;
-            should_close = true;
+            true
         } else if path == b"/echo" || path.starts_with(b"/echo/") || path.starts_with(b"/echo?") {
             let ua_str = String::from_utf8_lossy(ua);
             let path_str = String::from_utf8_lossy(path);
@@ -522,10 +515,10 @@ fn handle_conn(
                     Connection::Close
                 },
             )?;
-            should_close = !keep_alive;
+            !keep_alive
         } else {
             return stream.write_all(resps.resp_404_close);
-        }
+        };
 
         if should_close {
             return Ok(());
@@ -647,6 +640,22 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_does_not_depend_on_rewrite_status() {
+        for ua in [b"FFFF", b"test"] {
+            let stats = Stats::new();
+            stats.record(ua, 1);
+            stats.record(ua, 1);
+            for _ in 2..256 {
+                stats.record(b"next", 1);
+            }
+            assert_eq!(stats.last_ua.lock().unwrap().as_bytes(), ua);
+            stats.record(b"next", 1);
+            assert_eq!(&*stats.last_ua.lock().unwrap(), "next");
+            assert_eq!(stats.total.load(Ordering::Relaxed), 257);
+        }
+    }
 
     #[test]
     fn reject_ambiguous_or_unsupported_framing() {

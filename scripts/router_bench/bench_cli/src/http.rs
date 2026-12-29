@@ -21,7 +21,7 @@ impl ConnReader {
         })
     }
 
-    pub(super) fn read_http_response(&mut self) -> io::Result<(u16, u64, bool)> {
+    pub(super) fn read_http_response(&mut self, path: &str) -> io::Result<(u16, u64, bool)> {
         let mut total_recv: u64 = 0;
 
         // Read until end of response headers (\r\n\r\n)
@@ -52,6 +52,19 @@ impl ConnReader {
 
         let (status, content_length, server_close) = parse_response_headers(&self.buf[..hdr_end])?;
 
+        let expected = match path.split('/').nth(1) {
+            Some("1k") => Some(1024),
+            Some("64k") => Some(65536),
+            Some("4m") => Some(4194304),
+            Some("cps") => Some(256),
+            _ => None,
+        };
+        if expected.is_some() && expected != content_length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong response size",
+            ));
+        }
         if let Some(cl) = content_length {
             let already_have = self.filled - hdr_end;
             if already_have >= cl {
@@ -223,7 +236,15 @@ pub(super) fn http_get_body(
     stream.read_to_end(&mut resp)?;
     let hdr_end = find_header_end(&resp)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid control response"))?;
-    Ok(String::from_utf8_lossy(&resp[hdr_end..]).to_string())
+    let (status, length, _) = parse_response_headers(&resp[..hdr_end])?;
+    let body = &resp[hdr_end..];
+    if status != 200 || length != Some(body.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {path} response"),
+        ));
+    }
+    String::from_utf8(body.to_vec()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]

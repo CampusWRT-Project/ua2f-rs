@@ -14,7 +14,7 @@ mod tcp_stream;
 mod worker;
 
 use crate::http_dfa::FlowVerdict;
-use crate::worker::run_worker;
+use crate::worker::Worker;
 use config::parse_args;
 #[cfg(feature = "ebpf")]
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use uarf_common::{sanitize_preserve_mark_mask, ConnMark};
+use uarf_common::{sanitize_preserve_mark_mask, ConnMark, UARF_RESERVED_MARK_MASK};
 
 use crate::cache::SessionTable;
 use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
@@ -139,9 +139,18 @@ pub(crate) fn parse_u32_mask(raw: &str) -> Option<u32> {
     }
 }
 
-pub(crate) fn split_connmark(raw_ct_mark: u32, preserve_mask: u32) -> (u32, ConnMark) {
+const MWAN_MARK_MASK: u32 = 0xfc00_0000;
+
+fn split_connmark(ct: u32, skb: u32, preserve_mask: u32) -> (u32, ConnMark) {
+    // MWAN stores one scalar slot. A fresh packet route supersedes a stale
+    // conntrack route, while independent policy flags survive from either.
     let mask = sanitize_preserve_mark_mask(preserve_mask);
-    (raw_ct_mark & mask, ConnMark::from_u32(raw_ct_mark & !mask))
+    let route = if skb & MWAN_MARK_MASK != 0 { skb } else { ct };
+    let flags = (ct | skb) & !MWAN_MARK_MASK;
+    (
+        (flags | (route & MWAN_MARK_MASK)) & mask,
+        ConnMark::from_u32(ct & UARF_RESERVED_MARK_MASK),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,20 +161,20 @@ pub(crate) enum MarkUpdate {
 
 pub(crate) fn compute_desired_connmark(
     verdict: FlowVerdict,
-    cur_mark: ConnMark,
+    ct_mark: u32,
     preserved_mark: u32,
 ) -> Option<MarkUpdate> {
     let high = sanitize_preserve_mark_mask(preserved_mark);
     match verdict {
         FlowVerdict::NotHttp => {
-            if cur_mark != ConnMark::NotHttp {
+            if ct_mark != (high | ConnMark::NOT_HTTP) {
                 Some(MarkUpdate::NotHttp(high | ConnMark::NOT_HTTP))
             } else {
                 None
             }
         }
         FlowVerdict::HttpKeepAlive | FlowVerdict::HttpCloseOffload => {
-            if cur_mark != ConnMark::HttpKeepAlive {
+            if ct_mark != (high | ConnMark::HTTP_KEEPALIVE) {
                 Some(MarkUpdate::KeepAlive(high | ConnMark::HTTP_KEEPALIVE))
             } else {
                 None
@@ -200,6 +209,7 @@ fn main() -> std::io::Result<()> {
     let ua_samples = cfg
         .stats_file
         .as_ref()
+        .filter(|_| !cfg.no_ua)
         .map(|_| Arc::new(UaSampleTable::new()));
 
     let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
@@ -218,7 +228,9 @@ fn main() -> std::io::Result<()> {
         cfg.queue_start,
         queue_end,
         cfg.queue_count,
-        if cfg.ua_template.is_empty() {
+        if cfg.no_ua {
+            "disabled"
+        } else if cfg.ua_template.is_empty() {
             "repeat-'F'"
         } else {
             "custom"
@@ -327,14 +339,17 @@ fn main() -> std::io::Result<()> {
     // NFQUEUE worker threads.
     let mut workers = Vec::with_capacity(cfg.queue_count as usize);
     for (qnum, sock) in nfq_sockets {
-        let w_cfg = cfg.clone();
-        let w_sessions = Arc::clone(&sessions);
-        let w_stats = Arc::clone(&stats);
-        let w_samples = ua_samples.as_ref().map(Arc::clone);
+        let worker = Worker {
+            queue_num: qnum,
+            cfg: cfg.clone(),
+            sessions: Arc::clone(&sessions),
+            stats: Arc::clone(&stats),
+            ua_samples: ua_samples.as_ref().map(Arc::clone),
+        };
         let h = thread::Builder::new()
             .name(format!("nfq-{qnum}"))
             .stack_size(256 * 1024)
-            .spawn(move || run_worker(qnum, sock, w_cfg, w_sessions, w_stats, w_samples))
+            .spawn(move || worker.run(sock))
             .map_err(|e| std::io::Error::new(e.kind(), format!("starting nfq-{qnum}: {e}")))?;
         workers.push(h);
     }
@@ -385,7 +400,9 @@ fn main() -> std::io::Result<()> {
             pid: std::process::id(),
             queue_start: cfg.queue_start,
             queues: cfg.queue_count,
-            ua_mode: if cfg.ua_template.is_empty() {
+            ua_mode: if cfg.no_ua {
+                "disabled"
+            } else if cfg.ua_template.is_empty() {
                 "repeat-F"
             } else {
                 "custom"
@@ -481,7 +498,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod main_logic_tests {
     use super::*;
-    use crate::http_dfa::HttpStreamDfa;
+    use crate::cache::ReorderState;
 
     #[test]
     fn reorder_downgrades_close_offload_and_defers_not_http() {
@@ -511,8 +528,8 @@ mod main_logic_tests {
     }
 
     #[test]
-    fn dfa_commits_reorder_budget_only_when_called() {
-        let mut dfa = HttpStreamDfa::new();
+    fn reorder_budget_commits_only_when_called() {
+        let mut dfa = ReorderState::default();
         assert!(dfa.desync_reorder_budget_remaining(1500, 8));
         assert!(!dfa.is_reordered_retransmit(1000));
         assert_eq!(dfa.desync_pkts, 0);
@@ -526,6 +543,34 @@ mod main_logic_tests {
     }
 
     #[test]
+    fn packet_route_wins_without_synthesizing_a_wan_slot() {
+        let mut conflicts = 0;
+        let mut legacy_bogus = 0;
+        for ct in 0..=24 {
+            for skb in 0..=24 {
+                let current = (ct << 26) | 0x0100_002c;
+                let packet = (skb << 26) | 0x0020_002b;
+                let (high, class) = split_connmark(current, packet, u32::MAX);
+                let expected = if skb != 0 { skb } else { ct };
+                assert_eq!(class, ConnMark::HttpKeepAlive);
+                assert_eq!(high, (expected << 26) | 0x0120_0000);
+                if ct != 0 && skb != 0 && ct != skb {
+                    conflicts += 1;
+                    legacy_bogus += usize::from((ct | skb) != ct && (ct | skb) != skb);
+                }
+            }
+        }
+        assert_eq!((conflicts, legacy_bogus), (552, 372));
+        let (high, mark) = split_connmark(0x0500_002c, 0x0800_0000, MWAN_MARK_MASK);
+        assert_eq!((high, mark), (0x0800_0000, ConnMark::HttpKeepAlive));
+        assert_eq!(
+            compute_desired_connmark(FlowVerdict::HttpKeepAlive, 0x0500_002c, high),
+            Some(MarkUpdate::KeepAlive(0x0800_002c))
+        );
+        assert_eq!(split_connmark(0xfd00_002b, 0, 0), (0, ConnMark::NotHttp));
+    }
+
+    #[test]
     fn preserve_mark_mask_preserves_policy_routing_bits_without_touching_reserved_bits() {
         assert_eq!(parse_u32_mask("0xf0000000"), Some(0xf000_0000));
         assert_eq!(parse_u32_mask("0X30000000"), Some(0x3000_0000));
@@ -535,28 +580,24 @@ mod main_logic_tests {
         // Low 20 bits reserved for ConnMark / DESYNC_INJECT_SO_MARK are always masked out.
         assert_eq!(sanitize_preserve_mark_mask(0xffff_ffff), 0xfff0_0000);
 
-        let (high, mark) = split_connmark(0x2000_002b, 0xf000_0000);
+        let (high, mark) = split_connmark(0x2000_002b, 0, 0xf000_0000);
         assert_eq!(high, 0x2000_0000);
         assert_eq!(mark, ConnMark::NotHttp);
 
-        let (high_uncls, mark_uncls) = split_connmark(0x1000_0000, 0xf000_0000);
+        let (high_uncls, mark_uncls) = split_connmark(0x1000_0000, 0, 0xf000_0000);
         assert_eq!(high_uncls, 0x1000_0000);
         assert_eq!(mark_uncls, ConnMark::Unclassified);
 
         assert_eq!(
-            compute_desired_connmark(FlowVerdict::NotHttp, ConnMark::Unclassified, 0x2000_0000),
+            compute_desired_connmark(FlowVerdict::NotHttp, 0, 0x2000_0000),
             Some(MarkUpdate::NotHttp(0x2000_0000 | ConnMark::NOT_HTTP))
         );
         assert_eq!(
-            compute_desired_connmark(FlowVerdict::NotHttp, ConnMark::NotHttp, 0x2000_0000),
+            compute_desired_connmark(FlowVerdict::NotHttp, 0x2000_002b, 0x2000_0000),
             None
         );
         assert_eq!(
-            compute_desired_connmark(
-                FlowVerdict::HttpCloseOffload,
-                ConnMark::Unclassified,
-                0x1000_0000
-            ),
+            compute_desired_connmark(FlowVerdict::HttpCloseOffload, 0, 0x1000_0000),
             Some(MarkUpdate::KeepAlive(
                 0x1000_0000 | ConnMark::HTTP_KEEPALIVE
             ))

@@ -146,8 +146,18 @@ mkdir -p "$OUT_DIR"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-export GZIP="-n"
-TAR_OPTS=(--format=gnu --numeric-owner --owner=0 --group=0)
+# Normalize nested IPKs and standalone bundles, including staging directory modes.
+umask 022
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}"
+[[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "Invalid SOURCE_DATE_EPOCH" >&2; exit 1; }
+export SOURCE_DATE_EPOCH LC_ALL=C
+TAR_OPTS=(--format=gnu --numeric-owner --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH")
+
+archive() {
+  local dir="$1" output="$2"
+  shift 2
+  tar "${TAR_OPTS[@]}" -C "$dir" -cf - "$@" | gzip -n > "$output"
+}
 
 # 1. Build standalone .tar.gz archive
 BUNDLE_NAME="uarf-v${CLEAN_VER}-${TARGET}"
@@ -163,7 +173,7 @@ install -m 0644 "$UCI_CONFIG" "$BUNDLE_DIR/openwrt/uarf.config"
 install -m 0755 "$HOTPLUG_SCRIPT" "$BUNDLE_DIR/openwrt/95-uarf.hotplug"
 
 TARBALL_OUT="$OUT_DIR/${BUNDLE_NAME}.tar.gz"
-tar "${TAR_OPTS[@]}" -C "$TMP_ROOT" -czf "$TARBALL_OUT" "$BUNDLE_NAME"
+archive "$TMP_ROOT" "$TARBALL_OUT" "$BUNDLE_NAME"
 echo "[package] created $TARBALL_OUT"
 
 # 2. Build OpenWrt .ipk package(s) (gzipped tar outer container per OpenWrt ipkg-build)
@@ -184,7 +194,7 @@ build_ipk() {
   install -m 0755 "$HOTPLUG_SCRIPT" "$data_dir/etc/hotplug.d/iface/95-uarf"
 
   local installed_size
-  installed_size="$(du -sb "$data_dir" | awk '{print $1}')"
+  installed_size="$(find "$data_dir" -type f -printf '%s\n' | awk '{sum += $1} END {print sum}')"
 
   cat > "$ctrl_dir/control" <<EOF
 Package: uarf
@@ -222,12 +232,12 @@ EOF
   chmod 0644 "$ctrl_dir/control" "$ctrl_dir/conffiles"
   chmod 0755 "$ctrl_dir/postinst" "$ctrl_dir/prerm"
 
-  tar "${TAR_OPTS[@]}" -C "$data_dir" -czf "$work/data.tar.gz" .
-  tar "${TAR_OPTS[@]}" -C "$ctrl_dir" -czf "$work/control.tar.gz" .
+  archive "$data_dir" "$work/data.tar.gz" .
+  archive "$ctrl_dir" "$work/control.tar.gz" .
   printf '2.0\n' > "$work/debian-binary"
 
   local ipk_out="$OUT_DIR/uarf_${CLEAN_VER}_${opkg_arch}.ipk"
-  tar "${TAR_OPTS[@]}" -C "$work" -czf "$ipk_out" ./debian-binary ./control.tar.gz ./data.tar.gz
+  archive "$work" "$ipk_out" ./debian-binary ./control.tar.gz ./data.tar.gz
   echo "[package] created $ipk_out"
 }
 

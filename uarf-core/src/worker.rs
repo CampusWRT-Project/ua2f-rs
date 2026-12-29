@@ -2,8 +2,7 @@
 use smallvec::SmallVec;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
-use uarf_common::{sanitize_preserve_mark_mask, ConnMark, DESYNC_REORDER_SO_MARK};
+use uarf_common::{ConnMark, DESYNC_REORDER_SO_MARK, UARF_RESERVED_MARK_MASK};
 
 use crate::cache::SessionTable;
 use crate::checksum::update_tcp_checksum_incremental;
@@ -13,52 +12,75 @@ use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_first_half,
     build_desync_reorder_second_half, choose_desync_split_point, is_intranet_dst, RawInjector,
 };
-use crate::netlink::NfqSocket;
+use crate::netlink::{NfqPacketView, NfqSocket};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, IpFamily, TCP_RST};
 use crate::stats_export::{UaSampleTable, MAX_UA_SAMPLE_LEN};
+use crate::tcp_stream::TcpStream;
 use crate::{
     compute_desired_connmark, resolve_verdict_after_reorder, split_connmark, MarkUpdate,
     ReorderStatus, RuntimeStats, SHUTDOWN,
 };
 
-pub(super) fn run_worker(
-    queue_num: u16,
-    mut sock: NfqSocket,
-    cfg: Config,
-    sessions: Arc<SessionTable>,
-    stats: Arc<RuntimeStats>,
-    ua_samples: Option<Arc<UaSampleTable>>,
-) {
-    let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
-    let mut old_tmp = [0u8; 512];
-    let mut new_tmp = [0u8; 512];
-    let mut inject_buf = [0u8; 128];
-    let mut reorder_buf = if cfg.pkt_cfg.desync_reorder != 0 {
-        Vec::with_capacity(2048)
-    } else {
-        Vec::new()
-    };
-    let mut reorder_first_buf = if cfg.pkt_cfg.desync_reorder != 0 {
-        Vec::with_capacity(2048)
-    } else {
-        Vec::new()
-    };
-    let raw_injector = if cfg.pkt_cfg.desync_inject != 0 || cfg.pkt_cfg.desync_reorder != 0 {
-        match RawInjector::open() {
-            Ok(inj) => Some(inj),
-            Err(e) => {
-                eprintln!(
-                    "[uarf-core q={queue_num}] warning: raw injector unavailable ({e}); desync disabled"
-                );
-                None
+pub(super) struct Worker {
+    pub queue_num: u16,
+    pub cfg: Config,
+    pub sessions: Arc<SessionTable>,
+    pub stats: Arc<RuntimeStats>,
+    pub ua_samples: Option<Arc<UaSampleTable>>,
+}
+
+impl Worker {
+    pub fn run(self, mut sock: NfqSocket) {
+        let queue_num = self.queue_num;
+        let mut process = self.packet_handler();
+        while !SHUTDOWN.load(Ordering::Relaxed) {
+            if let Err(e) = sock.recv_batch(&mut process) {
+                if !SHUTDOWN.load(Ordering::Relaxed) {
+                    eprintln!("[uarf-core q={queue_num}] recv error: {e}");
+                }
             }
         }
-    } else {
-        None
-    };
+    }
 
-    while !SHUTDOWN.load(Ordering::Relaxed) {
-        let res = sock.recv_batch(|buf, view| {
+    pub fn packet_handler(
+        self,
+    ) -> impl FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>) {
+        let Self {
+            queue_num,
+            cfg,
+            sessions,
+            stats,
+            ua_samples,
+        } = self;
+        let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
+        let mut old_tmp = [0u8; 512];
+        let mut new_tmp = [0u8; 512];
+        let mut inject_buf = [0u8; 128];
+        let mut reorder_buf = if cfg.pkt_cfg.desync_reorder != 0 {
+            Vec::with_capacity(2048)
+        } else {
+            Vec::new()
+        };
+        let mut reorder_first_buf = if cfg.pkt_cfg.desync_reorder != 0 {
+            Vec::with_capacity(2048)
+        } else {
+            Vec::new()
+        };
+        let raw_injector = if cfg.pkt_cfg.desync_inject != 0 || cfg.pkt_cfg.desync_reorder != 0 {
+            match RawInjector::open() {
+                Ok(inj) => Some(inj),
+                Err(e) => {
+                    eprintln!(
+                        "[uarf-core q={queue_num}] warning: raw injector unavailable ({e}); desync disabled"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        move |buf, view| {
             stats.packets_seen.fetch_add(1, Ordering::Relaxed);
 
             let Some((p_start, p_end)) = view.payload_range else {
@@ -78,9 +100,8 @@ pub(super) fn run_worker(
             }
 
             let tcp_info = parse_tcp_from_ip(pkt, ip);
-            let (ct_high, cur_mark) = split_connmark(view.ct_mark, cfg.preserve_mark_mask);
-            let preserved_mark =
-                ct_high | (view.skb_mark & sanitize_preserve_mark_mask(cfg.preserve_mark_mask));
+            let (preserved_mark, cur_mark) =
+                split_connmark(view.ct_mark, view.skb_mark, cfg.preserve_mark_mask);
 
             // Defense-in-depth: honor bypass_intranet on original-direction packets even if
             // redirected here via fragmentation or non-standard nftables rules.
@@ -135,7 +156,9 @@ pub(super) fn run_worker(
                                             preserved_mark,
                                         ) {
                                             Ok(()) => {
-                                                stats.desync_injected.fetch_add(1, Ordering::Relaxed);
+                                                stats
+                                                    .desync_injected
+                                                    .fetch_add(1, Ordering::Relaxed);
                                             }
                                             Err(e) if cfg.verbose => {
                                                 eprintln!(
@@ -170,16 +193,26 @@ pub(super) fn run_worker(
                 }
             }
 
+            let mut modified_len = l3_res.modified.then_some(orig_len);
             let Some(info) = tcp_info else {
-                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
+                return (false, None, modified_len);
             };
-
-            let conn_id = view.ct_id.unwrap_or(info.flow_hash);
+            if cfg.no_ua && cfg.pkt_cfg.desync_reorder == 0 {
+                return (false, None, modified_len);
+            }
+            let conn_id = info.connection_id(view.ct_id, pkt);
             let is_syn = info.tcp_flags & 0x12 == 0x02;
-            if is_syn {
-                sessions.with_session(conn_id, Instant::now(), |stream| {
-                    stream.observe_syn(info.seq)
-                });
+            if is_syn && !cfg.no_ua {
+                sessions.with_session(
+                    conn_id,
+                    || true,
+                    |session| {
+                        session
+                            .http
+                            .get_or_insert_with(TcpStream::new)
+                            .observe_syn(info.seq)
+                    },
+                );
             }
             // Keep FIN history until conntrack destruction: data may still retransmit.
             if info.payload_len == 0 {
@@ -187,15 +220,16 @@ pub(super) fn run_worker(
                 if (info.tcp_flags & TCP_RST) != 0 {
                     sessions.remove(conn_id);
                 }
-                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
+                return (false, None, modified_len);
             }
 
-            // Only proven non-HTTP streams may bypass rewriting.
-            if cur_mark == ConnMark::NotHttp {
-                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
+            // Compare only fields owned by this configuration. A route change
+            // can require a mark update even when the HTTP class is unchanged.
+            let current = view.ct_mark & (cfg.preserve_mark_mask | UARF_RESERVED_MARK_MASK);
+            if !cfg.no_ua && cur_mark == ConnMark::NotHttp {
+                let mark = preserved_mark | ConnMark::NOT_HTTP;
+                return (false, (current != mark).then_some(mark), modified_len);
             }
-
-            let now = Instant::now();
             let payload_slice = &pkt[info.payload_offset..info.payload_offset + info.payload_len];
 
             let desync_reorder_candidate = cfg.pkt_cfg.desync_reorder != 0
@@ -208,47 +242,48 @@ pub(super) fn run_worker(
                 && info.payload_len > 1
                 && (info.tcp_flags & 0x07) == 0;
 
-            // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
+            if cfg.no_ua && !desync_reorder_candidate {
+                return (false, None, modified_len);
+            }
             let mut can_reorder = false;
-
-            let verdict = sessions.with_session(conn_id, now, |dfa| {
-                // Missing state after expiry/restart cannot safely classify a continuation.
-                let payload_seq = info.seq.wrapping_add(is_syn as u32);
-                let offset = dfa.sequence_offset(payload_seq);
-                if offset.is_none() && (cur_mark != ConnMark::Unclassified || !looks_like_http_start(payload_slice)) {
-                    // Midstream attach cannot distinguish a UA continuation from
-                    // non-HTTP. Without SYN sequence state, fail closed.
-                    return None;
-                }
-                if desync_reorder_candidate {
-                    // Only decide here; packet budget/state is committed after the raw
-                    // second-half send and first-half truncation both succeed.
-                    can_reorder = !dfa.is_reordered_retransmit(info.seq)
-                        && dfa.desync_reorder_budget_remaining(
-                            cfg.pkt_cfg.desync_reorder_bytes,
-                            cfg.pkt_cfg.desync_reorder_packets,
-                        );
-                }
-                let result = dfa.feed_segment(
-                    payload_seq,
-                    payload_slice,
-                    &mut spans,
-                );
-                if result.is_none() && cfg.verbose {
+            let mut offset = None;
+            let verdict = sessions.with_session(
+                conn_id,
+                || {
+                    cfg.no_ua
+                        || (cur_mark == ConnMark::Unclassified
+                            && looks_like_http_start(payload_slice))
+                },
+                |session| {
+                    if desync_reorder_candidate {
+                        can_reorder = !session.reorder.is_reordered_retransmit(info.seq)
+                            && session.reorder.desync_reorder_budget_remaining(
+                                cfg.pkt_cfg.desync_reorder_bytes,
+                                cfg.pkt_cfg.desync_reorder_packets,
+                            );
+                    }
+                    if cfg.no_ua {
+                        return Some(FlowVerdict::NeedMore);
+                    }
+                    let stream = session.http.get_or_insert_with(TcpStream::new);
+                    let payload_seq = info.seq.wrapping_add(is_syn as u32);
+                    offset = stream.sequence_offset(payload_seq);
+                    stream.feed_segment(payload_seq, payload_slice, &mut spans)
+                },
+            );
+            let Some(verdict) = verdict.flatten() else {
+                if cfg.verbose {
                     eprintln!("[uarf-core q={queue_num}] stream drop: ct={conn_id} seq={} len={} offset={offset:?}", info.seq, info.payload_len);
                 }
-                result
-            });
-            let Some(verdict) = verdict else {
                 return (true, None, None);
             };
 
-            let mut modified_len = if l3_res.modified { Some(orig_len) } else { None };
             if !spans.is_empty() {
                 if let Some(ref tbl) = ua_samples {
                     if let Some(first) = spans.iter().find(|s| s.repl_offset == 0 && s.len > 0) {
                         let abs_start = info.payload_offset + first.offset;
-                        let sample_end = (abs_start + first.len.min(MAX_UA_SAMPLE_LEN)).min(pkt.len());
+                        let sample_end =
+                            (abs_start + first.len.min(MAX_UA_SAMPLE_LEN)).min(pkt.len());
                         if abs_start < sample_end {
                             tbl.record_packet(pkt, &pkt[abs_start..sample_end]);
                         }
@@ -336,15 +371,19 @@ pub(super) fn run_worker(
                                         drop_original = true;
                                         modified_len = None;
                                         stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
-                                        let remaining = sessions.with_session(conn_id, now, |dfa| {
-                                                dfa.commit_desync_reorder(
+                                        let remaining = sessions.with_session(
+                                            conn_id,
+                                            || false,
+                                            |session| {
+                                                session.reorder.commit_desync_reorder(
                                                     info.seq,
                                                     info.payload_len,
                                                     cfg.pkt_cfg.desync_reorder_bytes,
                                                     cfg.pkt_cfg.desync_reorder_packets,
                                                 )
-                                        });
-                                        reorder = if remaining {
+                                            },
+                                        );
+                                        reorder = if remaining == Some(true) {
                                             ReorderStatus::BudgetRemaining
                                         } else {
                                             ReorderStatus::BudgetExhausted
@@ -373,7 +412,7 @@ pub(super) fn run_worker(
             if matches!(verdict, FlowVerdict::NotHttp) {
                 sessions.remove(conn_id);
             }
-            let desired_mark = match compute_desired_connmark(verdict, cur_mark, preserved_mark) {
+            let desired_mark = match compute_desired_connmark(verdict, current, preserved_mark) {
                 Some(MarkUpdate::NotHttp(m)) => {
                     stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
                     Some(m)
@@ -386,12 +425,6 @@ pub(super) fn run_worker(
             };
 
             (drop_original, desired_mark, modified_len)
-        });
-
-        if let Err(e) = res {
-            if !SHUTDOWN.load(Ordering::Relaxed) {
-                eprintln!("[uarf-core q={queue_num}] recv error: {e}");
-            }
         }
     }
 }

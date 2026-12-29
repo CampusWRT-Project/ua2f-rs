@@ -7,6 +7,12 @@ msgstr ""
 msgid "RUNNING"
 msgstr ""
 
+msgid "MANAGED BY CAMPUSGUARD"
+msgstr ""
+
+msgid "STATUS UNAVAILABLE"
+msgstr ""
+
 msgid "NOT RUNNING"
 msgstr ""
 

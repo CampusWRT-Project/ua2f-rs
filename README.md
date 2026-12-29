@@ -6,6 +6,8 @@
 
 - **HTTPS traffic is out of scope for `User-Agent` rewriting**: `ua2f-rs` operates strictly on cleartext HTTP/1.x payloads at the packet layer and does **not** perform TLS MITM/decryption. Encrypted HTTPS/TLS streams are classified as non-HTTP (`ct mark = 43`) and handed off to fast-path forwarding (only L3/L4 header normalization and optional DPI desync apply).
 
+- UA rewriting is enabled by default. Pass `--no-ua` to `uarf-core` to disable HTTP classification, replay tracking, UA rewriting and UA samples, even with `--ua` or `--stats-file`. Configured IP, TCP SYN and transport processing still applies.
+
 ## Build & Test
 
 Run the daemon tests on Linux or in WSL with a Linux Rust toolchain.
