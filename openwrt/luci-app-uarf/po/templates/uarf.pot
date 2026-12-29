@@ -184,7 +184,7 @@ msgstr ""
 msgid "CR/LF characters are not allowed"
 msgstr ""
 
-msgid "Use 1–16 queues and a queue range within 0–65535."
+msgid "Use 1–4 queues and a queue range within 0–65535."
 msgstr ""
 
 msgid "Invalid interface name"

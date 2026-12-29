@@ -30,6 +30,24 @@ struct RewriteSpan {
 pub const REPLAY_BYTES_PER_STREAM: usize =
     HISTORY_PACKETS * size_of::<RewriteRecord>() + MAX_SPANS_PER_STREAM * size_of::<RewriteSpan>();
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sequence {
+    #[default]
+    Contiguous,
+    Replay,
+    Overlap,
+    HeldBody,
+    Gap,
+    Floor,
+    RangeFull,
+    AfterClose,
+}
+#[derive(Default)]
+pub struct SegmentOutcome {
+    pub sequence: Sequence,
+    pub oversized: bool,
+    pub fresh_len: usize,
+}
 pub struct TcpStream {
     dfa: HttpStreamDfa,
     history: VecDeque<RewriteRecord>,
@@ -132,12 +150,29 @@ impl TcpStream {
 
     /// `None` means the packet must be dropped; no parser state was advanced.
     /// Retransmits older than our bounded history fail closed rather than leak.
+    #[cfg(test)]
+    pub fn reserved_ring_bytes(&self) -> usize {
+        self.history.capacity() * size_of::<RewriteRecord>()
+            + self.history_spans.capacity() * size_of::<RewriteSpan>()
+    }
+
+    #[cfg(test)]
     pub fn feed_segment(
         &mut self,
         seq: u32,
         payload: &[u8],
         spans: &mut SmallVec<[UaSpan; 8]>,
     ) -> Option<FlowVerdict> {
+        self.observe_segment(seq, payload, spans, &mut SegmentOutcome::default())
+    }
+    pub fn observe_segment(
+        &mut self,
+        seq: u32,
+        payload: &[u8],
+        spans: &mut SmallVec<[UaSpan; 8]>,
+        outcome: &mut SegmentOutcome,
+    ) -> Option<FlowVerdict> {
+        *outcome = SegmentOutcome::default();
         spans.clear();
         let diff = self.sequence_offset(seq).unwrap_or(0);
         if diff > 0 {
@@ -146,9 +181,14 @@ impl TcpStream {
             if self
                 .dfa
                 .is_within_fixed_body(diff as u64, payload.len() as u64)
-                && self.record_oob_body_range(seq, seq.wrapping_add(payload.len() as u32))
             {
-                return Some(self.verdict);
+                if self.record_oob_body_range(seq, seq.wrapping_add(payload.len() as u32)) {
+                    outcome.sequence = Sequence::HeldBody;
+                    return Some(self.verdict);
+                }
+                outcome.sequence = Sequence::RangeFull;
+            } else {
+                outcome.sequence = Sequence::Gap;
             }
             return None;
         }
@@ -159,6 +199,7 @@ impl TcpStream {
         };
         let old_len = overlap.min(payload.len());
         if old_len > 0 {
+            outcome.sequence = Sequence::Floor;
             let first = self.history.front()?;
             if (seq.wrapping_sub(first.seq) as i32) < 0 {
                 return None;
@@ -186,10 +227,12 @@ impl TcpStream {
             }
         }
         if overlap >= payload.len() {
+            outcome.sequence = Sequence::Replay;
             return Some(self.verdict);
         }
         if self.verdict == FlowVerdict::HttpCloseOffload {
             spans.clear();
+            outcome.sequence = Sequence::AfterClose;
             return None;
         }
         let new_seq = seq.wrapping_add(old_len as u32);
@@ -200,7 +243,14 @@ impl TcpStream {
             offset: span.offset + old_len,
             ..*span
         }));
+        outcome.fresh_len = len;
+        outcome.sequence = if old_len == 0 {
+            Sequence::Contiguous
+        } else {
+            Sequence::Overlap
+        };
         self.retain_segment(new_seq, len, &fresh);
+        outcome.oversized = self.history.is_empty();
         self.next_seq = Some(seq.wrapping_add(payload.len() as u32));
         if !self.oob_body_ranges.is_empty() {
             self.drain_contiguous_oob_body();
@@ -447,5 +497,52 @@ mod tests {
         // Next request is parsed and rewritten cleanly.
         let out_next = rewrite(&mut stream, seq_next, next).unwrap();
         assert!(!out_next.windows(7).any(|w| w == b"Secret2"));
+    }
+}
+
+#[cfg(test)]
+mod recovery_metrics {
+    use super::*;
+    #[test]
+    fn sequence_decisions_have_one_reason_and_no_payload_retention() {
+        let mut stream = TcpStream::new();
+        let mut spans = SmallVec::new();
+        let mut event = SegmentOutcome::default();
+        let mut check = |seq, payload: &[u8], expected: Sequence, fresh| {
+            let verdict = stream.observe_segment(seq, payload, &mut spans, &mut event);
+            assert_eq!((event.sequence, event.fresh_len), (expected, fresh));
+            verdict
+        };
+        assert!(check(0, b"GET ", Sequence::Contiguous, 4).is_some());
+        assert!(check(0, b"GET ", Sequence::Replay, 0).is_some());
+        assert!(check(1, b"ET /", Sequence::Overlap, 1).is_some());
+        assert!(check(9, b"x", Sequence::Gap, 0).is_none());
+        assert!(check(u32::MAX, b"xy", Sequence::Floor, 0).is_none());
+        let mut stream = TcpStream::new();
+        let header = b"POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n";
+        stream
+            .observe_segment(0, header, &mut spans, &mut event)
+            .unwrap();
+        for i in 1..=9 {
+            let result =
+                stream.observe_segment(header.len() as u32 + 2 * i, b"x", &mut spans, &mut event);
+            assert_eq!(result.is_some(), i <= 8);
+            assert_eq!(
+                event.sequence,
+                if i == 9 {
+                    Sequence::RangeFull
+                } else {
+                    Sequence::HeldBody
+                }
+            );
+        }
+        let mut stream = TcpStream::new();
+        stream
+            .observe_segment(0, &vec![b'x'; 65537], &mut spans, &mut event)
+            .unwrap();
+        assert!(event.oversized);
+        assert_eq!(event.sequence, Sequence::Contiguous);
+        assert_eq!(stream.history_bytes, 0);
+        println!("contiguous=1 replay=1 overlap=1 gap=1 floor=1 held=8 exhausted=1 oversized=1");
     }
 }

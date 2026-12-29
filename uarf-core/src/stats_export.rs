@@ -1,399 +1,205 @@
-use std::fmt::Write as _;
+use crate::runtime::sample::unix_now_secs;
+use crate::runtime::write_stats_atomic;
+use crate::{
+    cache::SessionTable,
+    config::Config,
+    queue_stats::RuntimeStats,
+    readiness::{monotonic_ms, Readiness},
+};
+use serde_json::{json, Value};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{io, sync::Arc};
 
-pub const MAX_UA_SAMPLES: usize = 32;
-pub const MAX_UA_SAMPLE_LEN: usize = 96;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UaSample {
-    pub src_ip: String,
-    pub original_ua: String,
-    pub hits: u64,
-    pub last_seen: u64,
-}
-
-#[derive(Default)]
-pub struct UaSampleTable {
-    inner: Mutex<Vec<UaSample>>,
-}
-
-pub fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn format_src_ip(raw_pkt: &[u8]) -> String {
-    let version = raw_pkt.first().map(|b| b >> 4);
-    if version == Some(4) && raw_pkt.len() >= 16 {
-        format!(
-            "{}.{}.{}.{}",
-            raw_pkt[12], raw_pkt[13], raw_pkt[14], raw_pkt[15]
-        )
-    } else if version == Some(6) && raw_pkt.len() >= 24 {
-        let mut out = String::with_capacity(39);
-        for i in 0..8 {
-            if i > 0 {
-                out.push(':');
+fn exact(section: &mut Value) {
+    let mut strings = json!({});
+    if let Some(obj) = section.as_object() {
+        for (name, value) in obj {
+            if let Some(n) = value.as_u64() {
+                strings[name] = Value::String(n.to_string());
+            } else if value.is_null() {
+                strings[name] = Value::Null;
             }
-            let seg = u16::from_be_bytes([raw_pkt[8 + i * 2], raw_pkt[9 + i * 2]]);
-            let _ = write!(&mut out, "{seg:x}");
         }
-        out
-    } else {
-        "unknown".to_string()
     }
+    section["counters_u64"] = strings;
 }
 
-pub fn sanitize_ua_sample(raw: &[u8]) -> Option<String> {
-    let mut s = String::with_capacity(raw.len().min(MAX_UA_SAMPLE_LEN));
-    for &b in raw.iter().take(MAX_UA_SAMPLE_LEN) {
-        if (0x20..=0x7e).contains(&b) {
-            s.push(b as char);
-        } else if b == b'\t' {
-            s.push(' ');
+fn aggregate(ct: &RuntimeStats, queues: &[Arc<RuntimeStats>], sessions: &SessionTable) -> Value {
+    let mut total = ct.snapshot();
+    let mut rows = Vec::new();
+    for q in queues {
+        let data = q.snapshot();
+        let mut row = json!({});
+        if let Some(obj) = data.as_object() {
+            for (key, v) in obj {
+                total[key] = Value::from(
+                    total[key]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_add(v.as_u64().unwrap_or(0)),
+                );
+            }
+        }
+        for k in [
+            "packets_received",
+            "startup_accepted",
+            "handler_entries",
+            "incomplete_copy_drops",
+            "malformed_drops",
+            "admission_refused",
+            "verdicts_sent",
+            "drops_sent",
+            "verdict_errors",
+            "receive_errors",
+        ] {
+            row[k] = data[k].clone();
+        }
+        exact(&mut row);
+        rows.push(row);
+    }
+    if let Some(obj) = total.as_object_mut() {
+        for (name, legacy) in [
+            ("empty_payload_fastpath", "l0_empty"),
+            ("l1_non_http_hits", "l1_hits"),
+            ("marked_not_http", "not_http"),
+            ("marked_keepalive", "keepalive"),
+            ("marked_close_offload", "close_offload"),
+        ] {
+            if let Some(value) = obj.remove(name) {
+                obj.insert(legacy.into(), value);
+            }
         }
     }
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    sessions.append_counters(&mut total);
+    total["workers"] = Value::Array(rows);
+    exact(&mut total);
+    total
 }
 
-impl UaSampleTable {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(Vec::with_capacity(MAX_UA_SAMPLES)),
-        }
-    }
+pub fn tc_snapshot(stats: Option<uarf_common::Stats>, iface: Option<&str>, dir: &str) -> Value {
+    let attached = iface.is_some();
+    let valid = !attached || stats.is_some();
+    let s = stats.unwrap_or_default();
+    let mut tc = json!({"attached":attached,"iface":iface.unwrap_or(""),"dir":if attached{dir}else{""},
+        "packets_seen":valid.then_some(s.packets_seen),"ua_rewritten":valid.then_some(s.ua_rewritten),
+        "fallback_to_nfq":valid.then_some(s.fallback_to_nfq),"ttl_rewritten":valid.then_some(s.ttl_rewritten),
+        "ipid_zeroed":valid.then_some(s.ipid_zeroed),"tcp_ts_cleared":valid.then_some(s.tcp_ts_cleared),
+        "tcp_win_rewritten":valid.then_some(s.tcp_win_rewritten),"quic_blocked":valid.then_some(s.quic_blocked)});
+    exact(&mut tc);
+    tc
+}
 
-    /// Non-blocking cold-path recorder: uses `try_lock()` so worker threads never stall.
-    pub fn record_packet(&self, raw_pkt: &[u8], raw_ua: &[u8]) {
-        let Some(ua) = sanitize_ua_sample(raw_ua) else {
-            return;
+#[derive(Clone, Copy)]
+pub enum State {
+    Running,
+    Stopping,
+}
+pub struct Publisher<'a> {
+    pub config: &'a Config,
+    pub sessions: &'a SessionTable,
+    pub ct: &'a RuntimeStats,
+    pub queues: &'a [Arc<RuntimeStats>],
+    pub seq: u64,
+    pub errors: u64,
+}
+impl Publisher<'_> {
+    pub fn publish(&mut self, proof: &Readiness, tc: Value, state: State) -> io::Result<()> {
+        let Some(path) = &self.config.stats_file else {
+            return Ok(());
         };
-        let Ok(mut guard) = self.inner.try_lock() else {
-            return;
-        };
-        let src_ip = format_src_ip(raw_pkt);
-        let now = unix_now_secs();
-        self.record_locked(&mut guard, src_ip, ua, now);
-    }
-
-    fn record_locked(&self, entries: &mut Vec<UaSample>, src_ip: String, ua: String, now: u64) {
-        // The lock serializes observations. Keep the newest sample last so eviction
-        // and display order stay deterministic even when the wall clock steps back.
-        if let Some(index) = entries
-            .iter()
-            .position(|e| e.src_ip == src_ip && e.original_ua == ua)
-        {
-            let mut entry = entries.remove(index);
-            entry.hits = entry.hits.saturating_add(1);
-            entry.last_seen = now;
-            entries.push(entry);
-        } else {
-            if entries.len() == MAX_UA_SAMPLES {
-                entries.remove(0);
-            }
-            entries.push(UaSample {
-                src_ip,
-                original_ua: ua,
-                hits: 1,
-                last_seen: now,
-            });
-        }
-    }
-
-    pub fn snapshot(&self) -> Vec<UaSample> {
-        let entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        entries.iter().rev().cloned().collect()
-    }
-}
-
-pub(crate) mod counters {
-    //! Maintain 64-bit telemetry even on routers without native 64-bit atomics.
-    use std::time::{Duration, Instant};
-
-    #[cfg(target_has_atomic = "64")]
-    pub(crate) type StatCounter = std::sync::atomic::AtomicU64;
-
-    #[cfg(any(test, not(target_has_atomic = "64")))]
-    #[derive(Default)]
-    pub(crate) struct LockedCounter(std::sync::Mutex<u64>);
-
-    #[cfg(not(target_has_atomic = "64"))]
-    pub(crate) type StatCounter = LockedCounter;
-
-    #[cfg(any(test, not(target_has_atomic = "64")))]
-    impl LockedCounter {
-        pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
-            *self.0.lock().unwrap_or_else(|p| p.into_inner())
-        }
-
-        pub(crate) fn fetch_add(&self, delta: u64, _: std::sync::atomic::Ordering) -> u64 {
-            let mut value = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            let previous = *value;
-            *value = previous.wrapping_add(delta);
-            previous
-        }
-    }
-
-    #[derive(Default)]
-    pub(crate) struct RateLimit(Option<Instant>);
-
-    impl RateLimit {
-        pub(crate) fn allow(&mut self) -> bool {
-            if self
-                .0
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(10))
-            {
-                return false;
-            }
-            self.0 = Some(Instant::now());
-            true
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::sync::atomic::Ordering::Relaxed;
-
-        #[test]
-        fn counters_cross_the_32_bit_boundary() {
-            let native = StatCounter::default();
-            let fallback = LockedCounter::default();
-            for delta in [u64::from(u32::MAX), 2] {
-                native.fetch_add(delta, Relaxed);
-                fallback.fetch_add(delta, Relaxed);
-            }
-            assert_eq!(native.load(Relaxed), 4_294_967_297);
-            assert_eq!(fallback.load(Relaxed), 4_294_967_297);
-        }
-
-        #[test]
-        fn repeated_logs_are_suppressed_until_cooldown() {
-            let mut limiter = RateLimit::default();
-            assert!(limiter.allow());
-            assert!(!limiter.allow());
-            limiter.0 = limiter.0.map(|last| last - Duration::from_secs(11));
-            assert!(limiter.allow());
-        }
-    }
-}
-
-pub struct NfqSnapshot {
-    pub packets_seen: u64,
-    pub l0_empty: u64,
-    pub l1_hits: u64,
-    pub not_http: u64,
-    pub keepalive: u64,
-    pub close_offload: u64,
-    pub ua_rewritten: u64,
-    pub l3_mutated: u64,
-    pub ttl_rewritten: u64,
-    pub ipid_zeroed: u64,
-    pub tcp_ts_cleared: u64,
-    pub tcp_win_rewritten: u64,
-    pub quic_blocked: u64,
-    pub desync_reordered: u64,
-    pub desync_injected: u64,
-    pub ct_destroyed: u64,
-    pub verdicts_sent: u64,
-    pub startup_accepted: u64,
-    pub receive_errors: u64,
-    pub verdict_errors: u64,
-    pub ct_overruns: u64,
-    pub ct_truncated: u64,
-    pub ct_receive_errors: u64,
-}
-
-#[derive(Default)]
-pub struct EbpfSnapshot {
-    pub attached: bool,
-    pub iface: String,
-    pub dir: String,
-    pub packets_seen: u64,
-    pub ua_rewritten: u64,
-    pub fallback_to_nfq: u64,
-    pub ttl_rewritten: u64,
-    pub ipid_zeroed: u64,
-    pub tcp_ts_cleared: u64,
-    pub tcp_win_rewritten: u64,
-    pub quic_blocked: u64,
-}
-
-pub struct StatsMeta<'a> {
-    pub stopping: bool,
-    pub uptime_s: u64,
-    pub pid: u32,
-    pub queue_start: u16,
-    pub queues: u16,
-    pub ua_mode: &'a str,
-    pub active_sessions: usize,
-}
-
-pub fn push_json_escaped(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-pub fn render_stats_json(
-    ts: u64,
-    meta: &StatsMeta<'_>,
-    nfq: &NfqSnapshot,
-    ebpf: &EbpfSnapshot,
-    samples: &[UaSample],
-) -> String {
-    let total_packets = nfq.packets_seen.saturating_add(ebpf.packets_seen);
-    let total_ua = nfq.ua_rewritten.saturating_add(ebpf.ua_rewritten);
-    let total_ttl = nfq.ttl_rewritten.saturating_add(ebpf.ttl_rewritten);
-    let total_ipid = nfq.ipid_zeroed.saturating_add(ebpf.ipid_zeroed);
-    let total_tcpts = nfq.tcp_ts_cleared.saturating_add(ebpf.tcp_ts_cleared);
-    let total_tcpwin = nfq.tcp_win_rewritten.saturating_add(ebpf.tcp_win_rewritten);
-    let total_quic = nfq.quic_blocked.saturating_add(ebpf.quic_blocked);
-
-    let mut out = String::with_capacity(2048 + samples.len() * 140);
-    let _ = write!(
-        out,
-        "{{\"ts\":{ts},\"uptime_s\":{},\"pid\":{},\"queue_start\":{},\"queues\":{},\"ua_mode\":",
-        meta.uptime_s, meta.pid, meta.queue_start, meta.queues
-    );
-    push_json_escaped(&mut out, meta.ua_mode);
-    out.push_str(",\"state\":");
-    push_json_escaped(&mut out, if meta.stopping { "stopping" } else { "running" });
-    out.push_str(",\"ebpf_direction\":");
-    push_json_escaped(&mut out, if ebpf.attached { &ebpf.dir } else { "none" });
-    let _ = write!(
-        out,
-        ",\"active_sessions\":{},\"nfq\":{{\"packets_seen\":{},\"l0_empty\":{},\"l1_hits\":{},\"not_http\":{},\"keepalive\":{},\"close_offload\":{},\"ua_rewritten\":{},\"l3_mutated\":{},\"ttl_rewritten\":{},\"ipid_zeroed\":{},\"tcp_ts_cleared\":{},\"tcp_win_rewritten\":{},\"quic_blocked\":{},\"desync_reordered\":{},\"desync_injected\":{},\"ct_destroyed\":{},\"verdicts_sent\":{},\"startup_accepted\":{},\"receive_errors\":{},\"verdict_errors\":{},\"ct_overruns\":{},\"ct_truncated\":{},\"ct_receive_errors\":{}}},\"ebpf\":{{\"attached\":{},\"iface\":",
-        meta.active_sessions,
-        nfq.packets_seen,
-        nfq.l0_empty,
-        nfq.l1_hits,
-        nfq.not_http,
-        nfq.keepalive,
-        nfq.close_offload,
-        nfq.ua_rewritten,
-        nfq.l3_mutated,
-        nfq.ttl_rewritten,
-        nfq.ipid_zeroed,
-        nfq.tcp_ts_cleared,
-        nfq.tcp_win_rewritten,
-        nfq.quic_blocked,
-        nfq.desync_reordered,
-        nfq.desync_injected,
-        nfq.ct_destroyed,
-        nfq.verdicts_sent,
-        nfq.startup_accepted,
-        nfq.receive_errors,
-        nfq.verdict_errors,
-        nfq.ct_overruns,
-        nfq.ct_truncated,
-        nfq.ct_receive_errors,
-
-        if ebpf.attached { "true" } else { "false" }
-    );
-    push_json_escaped(&mut out, &ebpf.iface);
-    out.push_str(",\"dir\":");
-    push_json_escaped(&mut out, &ebpf.dir);
-    let _ = write!(
-        out,
-        ",\"packets_seen\":{},\"ua_rewritten\":{},\"fallback_to_nfq\":{},\"ttl_rewritten\":{},\"ipid_zeroed\":{},\"tcp_ts_cleared\":{},\"tcp_win_rewritten\":{},\"quic_blocked\":{}}},\"totals\":{{\"packets_seen\":{},\"ua_rewritten\":{},\"ttl_rewritten\":{},\"ipid_zeroed\":{},\"tcp_ts_cleared\":{},\"tcp_win_rewritten\":{},\"quic_blocked\":{}}},\"ua_samples\":[",
-        ebpf.packets_seen,
-        ebpf.ua_rewritten,
-        ebpf.fallback_to_nfq,
-        ebpf.ttl_rewritten,
-        ebpf.ipid_zeroed,
-        ebpf.tcp_ts_cleared,
-        ebpf.tcp_win_rewritten,
-        ebpf.quic_blocked,
-        total_packets,
-        total_ua,
-        total_ttl,
-        total_ipid,
-        total_tcpts,
-        total_tcpwin,
-        total_quic
-    );
-    for (idx, item) in samples.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"ip\":");
-        push_json_escaped(&mut out, &item.src_ip);
-        out.push_str(",\"ua\":");
-        push_json_escaped(&mut out, &item.original_ua);
-        let _ = write!(
-            out,
-            ",\"hits\":{},\"last_seen\":{}}}",
-            item.hits, item.last_seen
-        );
-    }
-    out.push_str("]}\n");
-    out
-}
-
-pub fn write_stats_atomic(path: &Path, json: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing stats filename")
-    })?;
-    // Never unlink a stale or unrelated file in a caller-selected directory.
-    for attempt in 0..16 {
-        let mut tmp_name = name.to_owned();
-        tmp_name.push(format!(".tmp.{}.{attempt}", std::process::id()));
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        };
-        let result = file.write_all(json.as_bytes());
-        drop(file);
-        let result = result.and_then(|()| fs::rename(&tmp_path, path));
+        let result = self.write(Path::new(path), proof, tc, state);
         if result.is_err() {
-            if let Err(err) = fs::remove_file(&tmp_path) {
-                eprintln!("[uarf-core] stats cleanup failed: {err}");
-            }
+            self.errors = self.errors.saturating_add(1)
         }
-        return result;
+        result
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "no unused stats temporary name",
-    ))
+    fn write(&mut self, path: &Path, proof: &Readiness, tc: Value, state: State) -> io::Result<()> {
+        let stopping = matches!(state, State::Stopping);
+        let now = monotonic_ms()?;
+        let mut out = proof.snapshot();
+        let nfq = aggregate(self.ct, self.queues, self.sessions);
+        let seq = self.seq.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        let mut totals = json!({});
+        // Legacy totals count hook observations. They cannot establish unique packets.
+        for key in [
+            "packets_seen",
+            "ua_rewritten",
+            "ttl_rewritten",
+            "ipid_zeroed",
+            "tcp_ts_cleared",
+            "tcp_win_rewritten",
+            "quic_blocked",
+        ] {
+            totals[key] = json!(nfq[key]
+                .as_u64()
+                .zip(tc[key].as_u64())
+                .map(|(a, b)| a.saturating_add(b)));
+        }
+        exact(&mut totals);
+        let mut loss = proof.loss();
+        for k in [
+            "ct_overruns",
+            "ct_truncated",
+            "ct_malformed",
+            "ct_receive_errors",
+            "receive_errors",
+            "verdict_errors",
+            "malformed_drops",
+            "incomplete_copy_drops",
+        ] {
+            loss = loss.saturating_add(nfq[k].as_u64().unwrap_or_default());
+        }
+        let valid = tc["packets_seen"].is_number();
+        let ready = out["queue_ready"] == true && !stopping;
+        let links = self.config.ebpf_obj.is_none() || tc["attached"] == true;
+        let (pressure, pressure_reason, open) = self.sessions.pressure_snapshot();
+        let reason = if stopping {
+            "stopping"
+        } else if !valid {
+            "map_error"
+        } else if !links {
+            "tc_unverified"
+        } else if loss != 0 {
+            "loss"
+        } else if nfq["ct_unavailable"] != 0 {
+            "ct_unavailable"
+        } else {
+            pressure_reason
+        };
+        let start = out["instance_start_ms"]
+            .as_u64()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let extra = json!({
+            "schema_version":2,"producer":"ua2f-rs","seq":seq,"monotonic_ms":now,
+            "interval_ms":self.config.stats_interval*1000,"valid_for_ms":6000,
+            "ts":unix_now_secs(),"uptime_s":now.saturating_sub(start)/1000,"state":if stopping{"stopping"}else{"running"},
+            "degraded":reason!="ok","reason":reason,"queue_ready":ready,
+            "coverage_state":if ready && valid{"partial"}else{"unknown"},"counter_source":if nfq["ct_unavailable"]!=0 && tc["attached"]==false{"nfqueue"}else{"mixed"},
+            "validity":{"topology":false,"capacity":pressure_reason!="sensor_missing","counters":valid && ready,"links":links},
+            "pressure":pressure.label(),"pressure_reason":pressure_reason,"loss_epoch":loss,
+            "admission":{"open":open && ready,"admitted":nfq["admitted"],"refused":nfq["admission_refused"],
+                "counters_u64":{"admitted":nfq["counters_u64"]["admitted"],"refused":nfq["counters_u64"]["admission_refused"]}},
+            "active_sessions":self.sessions.len(),"replay_reserved":self.sessions.len()*crate::tcp_stream::REPLAY_BYTES_PER_STREAM,
+            "ua_mode":if self.config.no_ua{"disabled"}else if self.config.ua_template.is_empty(){"repeat-F"}else{"custom"},
+            "ua_samples":[],"ebpf_attached":tc["attached"]==true,
+            "ebpf_direction":if tc["attached"]==true{tc["dir"].as_str().unwrap_or("none")}else{"none"},
+            "omitted":0,"export_errors":self.errors,"counters_u64":{"loss_epoch":loss.to_string(),"export_errors":self.errors.to_string()},
+            "totals_kind":"hook_observations","totals":totals,"nfq":nfq,"ebpf":tc
+        });
+        out.as_object_mut()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .extend(extra.as_object().ok_or(io::ErrorKind::InvalidData)?.clone());
+        out["published_ms"] = json!(monotonic_ms()?);
+        let bytes = out.to_string();
+        if bytes.len() > 32768 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        write_stats_atomic(path, &bytes)?;
+        self.seq = seq;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -424,121 +230,182 @@ mod tests {
 
     #[test]
     fn json_escaping_handles_quotes_backslashes_and_controls() {
-        let mut out = String::new();
-        push_json_escaped(&mut out, "Mozilla/5.0 \"Test\" \\ \n\x07");
+        let out = serde_json::to_string("Mozilla/5.0 \"Test\" \\ \n\x07").unwrap();
         assert_eq!(out, "\"Mozilla/5.0 \\\"Test\\\" \\\\ \\n\\u0007\"");
     }
+}
+
+#[cfg(test)]
+mod contract {
+    use super::*;
+    use crate::{config::parse_options, readiness::Phase};
+    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
-    fn ua_sample_table_dedups_and_bounds_capacity() {
-        let tbl = UaSampleTable::new();
-        let mut pkt = [0u8; 20];
-        pkt[0] = 0x45;
-        pkt[12..16].copy_from_slice(&[192, 168, 100, 208]);
-        tbl.record_packet(&pkt, b"Dalvik/2.1.0 (Linux; U; Android 15)");
-        tbl.record_packet(&pkt, b"Dalvik/2.1.0 (Linux; U; Android 15)");
-        let snap = tbl.snapshot();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].src_ip, "192.168.100.208");
-        assert_eq!(snap[0].hits, 2);
-
-        for i in 0..(MAX_UA_SAMPLES + 10) {
-            let ua = format!("Agent-{i}");
-            tbl.record_packet(&pkt, ua.as_bytes());
-        }
-        assert_eq!(tbl.snapshot().len(), MAX_UA_SAMPLES);
-    }
-
-    #[test]
-    fn recency_is_independent_of_clock_steps() {
-        let table = UaSampleTable::new();
-        let mut entries = Vec::new();
-        for i in 0..MAX_UA_SAMPLES {
-            table.record_locked(&mut entries, i.to_string(), "agent".into(), 100);
-        }
-        table.record_locked(&mut entries, "0".into(), "agent".into(), 50);
-        table.record_locked(&mut entries, "new".into(), "agent".into(), 40);
-        assert_eq!(entries.len(), MAX_UA_SAMPLES);
-        assert_eq!(entries.last().unwrap().src_ip, "new");
-        assert_eq!(entries[MAX_UA_SAMPLES - 2].hits, 2);
-        assert!(!entries.iter().any(|e| e.src_ip == "1"));
-    }
-
-    #[test]
-    fn render_stats_json_produces_valid_structure() {
-        let meta = StatsMeta {
-            stopping: false,
-            uptime_s: 42,
-            pid: 1234,
-            queue_start: 10010,
-            queues: 4,
-            ua_mode: "custom",
-            active_sessions: 7,
+    fn attached_tc_exports_exact_counters_and_combined_totals_in_both_directions() {
+        let mut cfg = parse_options(&[]).unwrap();
+        let path = std::env::temp_dir().join(format!("tc-snapshot-{}", std::process::id()));
+        cfg.stats_file = Some(path.to_str().unwrap().to_owned());
+        cfg.ua_template = b"private-user-agent".to_vec();
+        let mut proof = Readiness::new(&cfg).unwrap();
+        proof.bind(10010, (23, 524288));
+        proof.bind(10011, (24, 524288));
+        proof.publish(&cfg, Phase::Applied).unwrap();
+        let q = Arc::new(RuntimeStats::new());
+        q.packets_seen.fetch_add(100, Relaxed);
+        q.ua_rewritten.fetch_add(9, Relaxed);
+        let mut publisher = Publisher {
+            config: &cfg,
+            sessions: &SessionTable::new(),
+            ct: &RuntimeStats::new(),
+            queues: &[q],
+            seq: 0,
+            errors: 0,
         };
-        let nfq = NfqSnapshot {
-            packets_seen: 100,
-            l0_empty: 50,
-            l1_hits: 5,
-            not_http: 20,
-            keepalive: 10,
-            close_offload: 2,
-            ua_rewritten: 9,
-            l3_mutated: 3,
-            ttl_rewritten: 1,
-            ipid_zeroed: 3,
-            tcp_ts_cleared: 4,
-            tcp_win_rewritten: 2,
-            quic_blocked: 0,
-            desync_reordered: 0,
-            desync_injected: 0,
-            ct_destroyed: 12,
-            verdicts_sent: 0,
-            startup_accepted: 0,
-            receive_errors: 0,
-            verdict_errors: 0,
-            ct_overruns: 0,
-            ct_truncated: 0,
-            ct_receive_errors: 0,
-        };
-        let ebpf = EbpfSnapshot {
-            attached: true,
-            iface: "br-lan".to_string(),
-            dir: "ingress".to_string(),
-            packets_seen: 5000,
+        let counters = uarf_common::Stats {
+            packets_seen: 9_007_199_254_740_993,
             ua_rewritten: 1,
             fallback_to_nfq: 10,
-            ttl_rewritten: 0,
+            ttl_rewritten: 4_294_967_297,
             ipid_zeroed: 5000,
-            tcp_ts_cleared: 0,
+            tcp_ts_cleared: 41,
             tcp_win_rewritten: 200,
             quic_blocked: 3,
+            ..Default::default()
         };
-        let samples = vec![UaSample {
-            src_ip: "192.168.100.208".to_string(),
-            original_ua: "okhttp/4.12.0".to_string(),
-            hits: 5,
-            last_seen: 1700000000,
-        }];
-        let json = render_stats_json(1_700_000_001, &meta, &nfq, &ebpf, &samples);
-        assert!(json.contains("\"ts\":1700000001,\"uptime_s\":42"));
-        assert!(json.contains("\"state\":\"running\""));
-        assert!(json.contains("\"ebpf_direction\":\"ingress\""));
-        let stopped = render_stats_json(
-            1,
-            &StatsMeta {
-                stopping: true,
-                ..meta
-            },
-            &nfq,
-            &EbpfSnapshot::default(),
-            &[],
-        );
-        assert!(stopped.contains("\"state\":\"stopping\""));
-        assert!(stopped.contains("\"ebpf_direction\":\"none\""));
-        assert!(json.contains("\"last_seen\":1700000000"));
-        assert!(json.contains("\"ua_rewritten\":10"));
-        assert!(json.contains("\"packets_seen\":5100"));
-        assert!(json.contains("\"ip\":\"192.168.100.208\""));
-        assert!(json.contains("\"ua\":\"okhttp/4.12.0\""));
+        for direction in ["ingress", "egress"] {
+            let tc = tc_snapshot(Some(counters), Some("br-lan"), direction);
+            publisher.publish(&proof, tc, State::Running).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let stats: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(stats["validity"]["counters"], true);
+            assert_eq!(stats["ebpf_attached"], true);
+            assert_eq!(stats["ebpf_direction"], direction);
+            let ebpf = &stats["ebpf"];
+            assert_eq!(ebpf["attached"], true);
+            assert_eq!(ebpf["iface"], "br-lan");
+            assert_eq!(ebpf["dir"], direction);
+            for (key, expected) in [
+                ("packets_seen", counters.packets_seen),
+                ("ua_rewritten", counters.ua_rewritten),
+                ("fallback_to_nfq", counters.fallback_to_nfq),
+                ("ttl_rewritten", counters.ttl_rewritten),
+                ("ipid_zeroed", counters.ipid_zeroed),
+                ("tcp_ts_cleared", counters.tcp_ts_cleared),
+                ("tcp_win_rewritten", counters.tcp_win_rewritten),
+                ("quic_blocked", counters.quic_blocked),
+            ] {
+                assert_eq!(ebpf[key].as_u64(), Some(expected), "{key}");
+                assert_eq!(ebpf["counters_u64"][key], expected.to_string(), "{key}");
+            }
+            for (key, total) in [
+                ("packets_seen", 9_007_199_254_741_093_u64),
+                ("ua_rewritten", 10),
+            ] {
+                assert_eq!(stats["totals"][key], total);
+                assert_eq!(stats["totals"]["counters_u64"][key], total.to_string());
+            }
+            assert_eq!(stats["ua_samples"], json!([]));
+            assert!(stats.get("samples").is_none());
+            assert!(!text.contains("private-user-agent"));
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn exact_totals_freshness_and_failed_publish() {
+        let mut cfg = parse_options(&[]).unwrap();
+        let path = std::env::temp_dir().join(format!("snapshot-{}", std::process::id()));
+        cfg.stats_file = Some(path.to_str().unwrap().to_owned());
+        let mut proof = Readiness::new(&cfg).unwrap();
+        proof.bind(10010, (23, 524288));
+        proof.bind(10011, (24, 524288));
+        proof.publish(&cfg, Phase::Applied).unwrap();
+        let q = Arc::new(RuntimeStats::new());
+        q.startup_accepted.fetch_add(1, Relaxed);
+        q.verdicts_sent.fetch_add(1, Relaxed);
+        q.packets_received.fetch_add(1, Relaxed);
+        q.ua_rewritten.fetch_add(u64::MAX, Relaxed);
+        q.l3_mutated.fetch_add(9_007_199_254_740_993, Relaxed);
+        q.ttl_rewritten.fetch_add(4_294_967_297, Relaxed);
+        let mut publisher = Publisher {
+            config: &cfg,
+            sessions: &SessionTable::new(),
+            ct: &RuntimeStats::new(),
+            queues: &[q],
+            seq: 0,
+            errors: 0,
+        };
+        fs::create_dir(&path).unwrap();
+        assert!(publisher
+            .publish(&proof, tc_snapshot(None, None, ""), State::Running)
+            .is_err());
+        assert_eq!(publisher.seq, 0);
+        fs::remove_dir(&path).unwrap();
+        let mut last = 0;
+        for seq in 1..=3 {
+            let tc = tc_snapshot(None, (seq == 3).then_some("lan"), "ingress");
+            publisher
+                .publish(
+                    &proof,
+                    tc,
+                    if seq == 2 {
+                        State::Stopping
+                    } else {
+                        State::Running
+                    },
+                )
+                .unwrap();
+            let text = fs::read(&path).unwrap();
+            assert!(text.len() < 32768);
+            let stats: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(stats["seq"], seq);
+            assert_eq!(
+                stats["state"],
+                if seq == 2 { "stopping" } else { "running" }
+            );
+            assert_eq!(stats["schema_version"], 2);
+            assert_eq!(stats["valid_for_ms"], 6000);
+            assert_eq!(stats["export_errors"], 1);
+            let stamp = stats["monotonic_ms"].as_u64().unwrap();
+            assert!(stamp >= last && stamp >= stats["instance_start_ms"].as_u64().unwrap());
+            let published = stats["published_ms"].as_u64().unwrap();
+            assert!(stamp <= published && published <= monotonic_ms().unwrap());
+            last = stamp;
+            let nfq = &stats["nfq"];
+            assert_eq!(nfq["packets_seen"], 0);
+            assert_eq!(nfq["handler_entries"], 0);
+            assert_eq!(nfq["startup_accepted"], 1);
+            assert_eq!(nfq["counters_u64"]["ua_rewritten"], u64::MAX.to_string());
+            for k in [
+                "verdicts_sent",
+                "startup_accepted",
+                "receive_errors",
+                "verdict_errors",
+                "ct_overruns",
+                "ct_truncated",
+                "ct_receive_errors",
+                "l3_mutated",
+                "ttl_rewritten",
+            ] {
+                assert_eq!(nfq["counters_u64"][k], nfq[k].as_u64().unwrap().to_string());
+            }
+            if seq == 3 {
+                assert_eq!(stats["ebpf_attached"], true);
+                assert_eq!(stats["ebpf_direction"], "ingress");
+                assert_eq!(stats["reason"], "map_error");
+                assert_eq!(stats["validity"]["counters"], false);
+                assert!(stats["ebpf"]["packets_seen"].is_null());
+                assert!(stats["ebpf"]["counters_u64"]["packets_seen"].is_null());
+                assert!(stats["totals"]["packets_seen"].is_null());
+            } else {
+                assert_eq!(stats["ebpf_attached"], false);
+                assert_eq!(stats["ebpf_direction"], "none");
+                assert_eq!(stats["ebpf"]["attached"], false);
+                assert_eq!(stats["ebpf"]["packets_seen"], 0);
+                assert_eq!(stats["ebpf"]["counters_u64"]["packets_seen"], "0");
+            }
+        }
+        fs::remove_file(path).unwrap();
     }
 }

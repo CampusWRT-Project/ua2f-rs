@@ -729,7 +729,7 @@ read_and_validate_core_uci() {
 			return 1
 			;;
 	esac
-	config_get queues main queues 4
+	config_get queues main queues 2
 	config_get queue_start main queue_start 10010
 	config_get lan_iface main lan_iface "br-lan"
 
@@ -737,8 +737,8 @@ read_and_validate_core_uci() {
 		log_msg err "invalid non-numeric queue configuration (queue_start='${queue_start}', queues='${queues}')"
 		return 1
 	fi
-	if [ "$queues" -lt 1 ] || [ "$queues" -gt 16 ]; then
-		log_msg err "invalid worker queue count; expected 1..16"
+	if [ "$queues" -lt 1 ] || [ "$queues" -gt 4 ]; then
+		log_msg err "invalid worker queue count; expected 1..4"
 		return 1
 	fi
 	queue_end=$((queue_start + queues - 1))
@@ -969,10 +969,86 @@ reconcile_background_child() {
 	return "$rc"
 }
 
+# Negotiate before touching dispatch, including restart of an existing owner.
+check_capabilities() {
+	local caps flags flag
+	caps="$("$PROG" --print-capabilities)" || return 1
+	[ "${#caps}" -le 4096 ] || return 1
+	[ "$(jsonfilter -s "$caps" -e '@.budget_version')" = 1 ] || return 1
+	[ "$(jsonfilter -s "$caps" -e '@.receipt_version')" = 1 ] || return 1
+	flags="$(jsonfilter -s "$caps" -e '@.flags[*]')" || return 1
+	for flag in -q -n --maxlen --session-limit --shard-cap --rcvbuf-bytes --reserve-kib --role --generation --operation-id --status-file --preserve-mark-mask --ecn-policy; do
+		printf '%s\n' "$flags" | grep -Fxq -- "$flag" || return 1
+	done
+}
+
+prepare_grant() {
+	local previous=0
+	UARF_STATUS_DIR="${UARF_RUN_DIR:-/var/run/uarf}"
+	mkdir -p "$UARF_STATUS_DIR" && chmod 700 "$UARF_STATUS_DIR" || return 1
+	UARF_STATUS="$UARF_STATUS_DIR/status.json"
+	if [ -f "$UARF_STATUS_DIR/generation" ]; then
+		read -r previous < "$UARF_STATUS_DIR/generation" || return 1
+		is_uint "$previous" && [ "$previous" -lt 999999999 ] || return 1
+	fi
+	UARF_GENERATION=$((previous + 1))
+	UARF_OPERATION="$(tr -d '\n-' < /proc/sys/kernel/random/uuid)" || return 1
+	[ "${#UARF_OPERATION}" = 32 ] || return 1
+	printf '%s\n' "$UARF_GENERATION" > "$UARF_STATUS_DIR/generation.$$" &&
+		mv "$UARF_STATUS_DIR/generation.$$" "$UARF_STATUS_DIR/generation" || return 1
+	UARF_FIRST="$queue_start"
+	UARF_COUNT="$queues"
+	UARF_RESERVE=16384
+	[ "$queues" -le 2 ] || UARF_RESERVE=65536
+}
+
+receipt_field() {
+	jsonfilter -s "$receipt" -e "@.$1"
+}
+
+verify_receipt() {
+	local receipt pid ticks port i=0 root="${UARF_PROC_DIR:-/proc}" stamp
+	[ -f "$UARF_STATUS" ] && [ "$(wc -c < "$UARF_STATUS")" -le 4096 ] || return 1
+	receipt="$(cat "$UARF_STATUS")" || return 1
+	[ "$(receipt_field schema_version)" = 1 ] &&
+		[ "$(receipt_field owner)" = ua2f-rs ] &&
+		[ "$(receipt_field role)" = single ] &&
+		[ "$(receipt_field boot_id)" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
+		[ "$(receipt_field operation_id)" = "$UARF_OPERATION" ] &&
+		[ "$(receipt_field applied_generation)" = "$UARF_GENERATION" ] &&
+		[ "$(receipt_field ready)" = true ] &&
+		[ "$(receipt_field phase)" = applied ] &&
+		[ "$(receipt_field queues)" = "$UARF_COUNT" ] &&
+		[ "$(receipt_field maxlen)" = 256 ] &&
+		[ "$(receipt_field session_limit)" = 2048 ] &&
+		[ "$(receipt_field shard_cap)" = 128 ] &&
+		[ "$(receipt_field reserve_kib)" = "$UARF_RESERVE" ] &&
+		[ "$(receipt_field rcvbuf_request)" = 262144 ] &&
+		[ "$(receipt_field ecn_policy)" = preserve ] &&
+		[ "$(receipt_field clear_ecn_effective)" = false ] || return 1
+	for i in workers queues links ecn; do
+		[ "$(receipt_field "checks.$i")" = true ] || return 1
+	done
+	pid="$(receipt_field pid)" && is_uint "$pid" || return 1
+	ticks="$(awk '{print $22}' "$root/$pid/stat")" || return 1
+	[ -n "$ticks" ] && [ "$(receipt_field start_ticks)" = "$ticks" ] || return 1
+	stamp="$(receipt_field verified_ms)" || return 1
+	awk -v t="$stamp" 'NR == 1 { age = int($1 * 1000) - t; exit !(t ~ /^[0-9]+$/ && age >= -10 && age < 10000) }' /proc/uptime || return 1
+	i=0
+	while [ "$i" -lt "$UARF_COUNT" ]; do
+		[ "$(receipt_field "queue_ids[$i]")" = "$((UARF_FIRST+i))" ] &&
+			[ "$(receipt_field "rcvbuf_granted[$i]")" = 524288 ] || return 1
+		port="$(receipt_field "port_ids[$i]")" || return 1
+		awk -v q="$((UARF_FIRST+i))" -v p="$port" '$1 == q && $2 == p && p > 0 {n++} END {exit n!=1}' "$root/net/netfilter/nfnetlink_queue" || return 1
+		i=$((i+1))
+	done
+}
+
 start_service() {
 	# rc.common's rc_procd wrapper discards start_service's return value.
 	# service_started must propagate it after procd_close_service completes.
 	UARF_START_RC=1
+	UARF_OPERATION=
 	config_load uarf
 
 	# A new start invalidates any reconcile child left over from a previous
@@ -1000,6 +1076,7 @@ start_service() {
 	fi
 
 	read_and_validate_core_uci || return 1
+	check_capabilities && prepare_grant || { log_msg err "unsupported uarf-core budget or receipt"; return 1; }
 
 	handle_fw="$(read_flag handle_fw 1)" || return 1
 
@@ -1011,6 +1088,9 @@ start_service() {
 
 	procd_open_instance "uarf"
 	procd_set_param command "$PROG" -q "$queue_start" -n "$queues" --preserve-mark-mask 0xfff00000
+	procd_append_param command --maxlen 256 --session-limit 2048 --shard-cap 128 --rcvbuf-bytes 262144
+	procd_append_param command --reserve-kib "$UARF_RESERVE" --role standalone --ecn-policy preserve
+	procd_append_param command --generation "$UARF_GENERATION" --operation-id "$UARF_OPERATION" --status-file "$UARF_STATUS"
 	[ "$bypass_intranet" -eq 0 ] && procd_append_param command --no-bypass-intranet
 
 	if [ -n "$custom_ua" ]; then
@@ -1058,7 +1138,16 @@ start_service() {
 }
 
 service_started() {
-	return "${UARF_START_RC:-1}"
+	local attempt=0
+	[ "${UARF_START_RC:-1}" = 0 ] || return 1
+	[ -n "${UARF_OPERATION:-}" ] || return 0
+	while [ "$attempt" -lt 10 ]; do
+		verify_receipt && return 0
+		attempt=$((attempt+1))
+		sleep 1
+	done
+	log_msg err "no verified uarf-core readiness receipt for requested generation"
+	return 1
 }
 
 reload_fw() {
@@ -1092,7 +1181,7 @@ restart() {
 	enabled="$(read_flag enabled 0)" || return 1
 	handle_fw="$(read_flag handle_fw 1)" || return 1
 	if [ "$enabled" -eq 1 ]; then
-		( read_and_validate_core_uci ) || return 1
+		( read_and_validate_core_uci && check_capabilities ) || return 1
 	fi
 	if [ "$enabled" -eq 1 ] && [ "$handle_fw" -eq 1 ]; then
 		cancel_reconcile

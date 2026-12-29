@@ -5,25 +5,16 @@
 'require view';
 'require tools.widgets as widgets';
 
-const callServiceList = rpc.declare({
-  object: 'service',
-  method: 'list',
-  params: ['name'],
+const callSummary = rpc.declare({
+  object: 'luci.uarf',
+  method: 'summary_v2',
   reject: true
 });
 
 async function getServiceStatus() {
-  const services = await L.resolveDefault(callServiceList('uarf'), null);
-  if (!services || typeof services !== 'object') return 'unknown';
-  const instances = Object.values(services.uarf?.instances || {});
-  if (instances.some(instance => instance?.running === true)) return 'running';
-
-  const managed = await L.resolveDefault(callServiceList('campusguard'), null);
-  if (!managed || typeof managed !== 'object') return 'unknown';
-  const roles = Object.values(managed.campusguard?.instances || {});
-  // A running portal alone is not evidence of a managed UARF worker.
-  return roles.some(role => role?.running === true &&
-      role.command?.[0] === '/usr/bin/uarf-core') ? 'managed' : 'stopped';
+  const status = await L.resolveDefault(callSummary(), null);
+  return status?.schema_version === 2 &&
+      ['running', 'managed', 'stopped'].includes(status.state) ? status.state : 'unknown';
 }
 
 function renderStatus(status) {
@@ -44,18 +35,19 @@ function validInterface(name) {
 }
 
 function validQueueRange(start, count) {
-  return /^(0|[1-9]\d{0,4})$/.test(start) && /^([1-9]|1[0-6])$/.test(count) &&
+  return /^(0|[1-9]\d{0,4})$/.test(start) && /^[1-4]$/.test(count) &&
       Number(start) + Number(count) - 1 <= 65535;
 }
 
 return view.extend({
   render() {
-    const m = new form.Map(
+    const editable = L.hasViewPermission() === true;
+    const m = editable ? new form.Map(
         'uarf',
         _('UARF'),
         _('High-performance Rust User-Agent rewriter with Aya eBPF TC fast-path and Connmark-gated Netfilter Flowtable hardware/software offload.')
-    );
-    const status = m.section(form.TypedSection);
+    ) : null;
+    const status = editable ? m.section(form.TypedSection) : {};
     status.anonymous = true;
     status.render = () => {
       if (this._pollFn) {
@@ -63,6 +55,7 @@ return view.extend({
       }
       const label = E('p', {id: 'uarf_status'}, _('Collecting data…'));
       const bar = E('div', {class: 'cbi-section', id: 'status_bar'}, [label]);
+      let pending = false;
       const update = async () => {
         if (!document.body.contains(bar)) {
           poll.remove(update);
@@ -71,7 +64,9 @@ return view.extend({
           }
           return;
         }
-        const serviceStatus = await getServiceStatus();
+        if (pending) return;
+        pending = true;
+        const serviceStatus = await getServiceStatus().finally(() => { pending = false; });
         if (this._pollFn === update && document.body.contains(bar)) {
           label.replaceChildren(renderStatus(serviceStatus));
         }
@@ -80,6 +75,8 @@ return view.extend({
       poll.add(update);
       return bar;
     };
+
+    if (!editable) return status.render();
 
     let o;
     const s = m.section(form.NamedSection, 'main', 'uarf');
@@ -118,8 +115,8 @@ return view.extend({
       _('Number of parallel NFQUEUE worker threads.')
     );
     const queues = o;
-    o.datatype = 'range(1,16)';
-    o.default = '4';
+    o.datatype = 'range(1,4)';
+    o.default = '2';
     o.rmempty = false;
 
     o = s.taboption(
@@ -132,7 +129,7 @@ return view.extend({
     queueStart.datatype = 'range(0,65535)';
     queueStart.default = '10010';
     queueStart.rmempty = false;
-    const rangeError = _('Use 1–16 queues and a queue range within 0–65535.');
+    const rangeError = _('Use 1–4 queues and a queue range within 0–65535.');
     queueStart.validate = (sectionId, value) =>
         validQueueRange(value, queues.formvalue(sectionId)) || rangeError;
     queues.validate = (sectionId, value) =>

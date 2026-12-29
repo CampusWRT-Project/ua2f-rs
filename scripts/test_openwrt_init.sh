@@ -90,6 +90,13 @@ setup_sandbox() {
 	UARF_SYSFS_NET="$SANDBOX/sys/class/net"
 	UARF_PROC_DIR="$SANDBOX/proc"
 	UARF_PROG="$SANDBOX/uarf-core"
+	UARF_RUN_DIR="$SANDBOX/run/uarf"
+	cat > "$UARF_PROG" <<'MOCK'
+#!/bin/sh
+[ "$1" = --print-capabilities ] || exit 1
+echo '{"budget_version":1,"receipt_version":1,"flags":["-q","-n","--maxlen","--session-limit","--shard-cap","--rcvbuf-bytes","--reserve-kib","--role","--generation","--operation-id","--status-file","--preserve-mark-mask","--ecn-policy"]}'
+MOCK
+	chmod 755 "$UARF_PROG"
 	UARF_EBPF_OBJ="$SANDBOX/uarf-ebpf"
 	UARF_FW_INIT="$SANDBOX/no-such-firewall-init"
 	UARF_RECONCILE_PID_FILE="$SANDBOX/run/uarf.reconcile.pid"
@@ -336,6 +343,14 @@ UCI_flow_offload="auto"
 UCI_flow_devices=""
 UCI_verbose=0
 
+jsonfilter() {
+	python3 -c 'import json,re,sys
+v=json.loads(sys.argv[1])
+for part in re.findall(r"[a-z0-9_]+",sys.argv[2]):
+    v=v[int(part)] if part.isdigit() else v[part]
+if isinstance(v,list):print(*v,sep=chr(10))
+else: print(str(v).lower() if isinstance(v,bool) else v)' "$2" "$4"
+}
 config_load() { :; }
 config_get() {
 	local var="$1" _sec="$2" opt="$3" def="${4:-}"
@@ -360,6 +375,31 @@ modprobe() { :; }
 # Reapplying rules must be atomic, and a failed transaction must retain dispatch.
 setup_sandbox "atomic_reload"
 start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--session-limit 2048 --shard-cap 128" "bounded session grant"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--status-file $UARF_STATUS" "receipt independent of stats"
+[ "${#UARF_OPERATION}" = 32 ] || fail "invalid operation id"
+if verify_receipt; then fail "missing receipt accepted"; fi
+printf '%s' '{"schema_version":1,"owner":"ua2f-rs","role":"single","boot_id":"stale"}' > "$UARF_STATUS"
+if verify_receipt; then fail "stale boot accepted"; fi
+( PROG=/bin/false; if start_service; then fail "unnegotiated flags accepted"; fi )
+mkdir -p "$UARF_PROC_DIR/2222" "$UARF_PROC_DIR/net/netfilter"
+awk 'BEGIN { for(i=1;i<=21;i++) printf "x "; print 321 }' > "$UARF_PROC_DIR/2222/stat"
+printf '10010 101\n10011 102\n10012 103\n10013 104\n' > "$UARF_PROC_DIR/net/netfilter/nfnetlink_queue"
+python3 - "$UARF_OPERATION" "$UARF_GENERATION" "$UARF_RESERVE" > "$UARF_STATUS" <<'PY'
+import json, pathlib, sys, time
+print(json.dumps(dict(schema_version=1, owner="ua2f-rs", role="single",
+    boot_id=pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    operation_id=sys.argv[1], applied_generation=int(sys.argv[2]), ready=True,
+    phase="applied", queues=4, maxlen=256, session_limit=2048, shard_cap=128,
+    reserve_kib=int(sys.argv[3]), rcvbuf_request=262144, rcvbuf_granted=[524288]*4,
+    ecn_policy="preserve", clear_ecn_effective=False, pid=2222, start_ticks=321,
+    checks=dict.fromkeys(["workers","queues","links","ecn"],True),
+    verified_ms=int(time.clock_gettime(time.CLOCK_BOOTTIME)*1000),
+    queue_ids=[10010,10011,10012,10013], port_ids=[101,102,103,104])))
+PY
+verify_receipt || fail "verified live listener rejected"
+printf '10010 101\n10011 102\n10012 103\n10013 999\n' > "$UARF_PROC_DIR/net/netfilter/nfnetlink_queue"
+if verify_receipt; then fail "wrong port accepted"; fi
 SAVED_RULESET="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_contains "$SAVED_RULESET" 'add table inet uarf' "idempotent table creation in transaction"
 assert_contains "$SAVED_RULESET" 'delete table inet uarf' "replacement deletion inside transaction"
@@ -1190,14 +1230,14 @@ UCI_verbose=0
 UCI_bypass_443=unexpected
 assert_rejects_start_and_reload "invalid bypass_443"
 UCI_bypass_443=1
-for UCI_queues in 0 17 65536; do
+for UCI_queues in 0 5 16 17 65536; do
 	assert_rejects_start_and_reload "queues=$UCI_queues"
 done
-UCI_queues=16
-UCI_queue_start=65520
+UCI_queues=4
+UCI_queue_start=65532
 start_service
 reload_fw
-UCI_queue_start=65521
+UCI_queue_start=65533
 assert_rejects_start_and_reload "end of queue range overflows"
 UCI_queue_start=10010
 UCI_flow_offload=invalid

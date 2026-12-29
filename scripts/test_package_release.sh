@@ -13,9 +13,20 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export SOURCE_DATE_EPOCH=1798553770
 FAKE_BIN="$TMP_DIR/uarf-core"
 FAKE_EBPF="$TMP_DIR/uarf-ebpf"
-printf '\177ELFmock-uarf-core\n' > "$FAKE_BIN"
+# Minimal little-endian ELF headers for the host-side identity checks.
+fixture_elf() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import pathlib, sys
+path, bits, machine = sys.argv[1:]
+data = bytearray(64)
+data[:6] = b"\x7fELF" + bytes([int(bits), 1])
+data[18:20] = int(machine).to_bytes(2, "little")
+pathlib.Path(path).write_bytes(data)
+PY
+}
+fixture_elf "$FAKE_BIN" 2 62
 chmod 0755 "$FAKE_BIN"
-printf '\177ELFmock-uarf-ebpf\n' > "$FAKE_EBPF"
+fixture_elf "$FAKE_EBPF" 2 247
 
 # 1. x86_64 with eBPF + leading 'v' version normalization
 bash "$ROOT/scripts/package_release.sh" \
@@ -43,7 +54,8 @@ done
 # Export only the files the packager needs. Do not inherit a parent checkout's epoch.
 export_dir="$TMP_DIR/export"
 mkdir -p "$export_dir/scripts" "$export_dir/openwrt/uarf"
-cp "$ROOT/scripts/package_release.sh" "$export_dir/scripts/"
+cp "$ROOT/scripts/package_release.sh" "$ROOT/scripts/release_inventory.py" "$export_dir/scripts/"
+export SOURCE_COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 cp -R "$ROOT/openwrt/uarf/files" "$export_dir/openwrt/uarf/"
 pack="$export_dir/scripts/package_release.sh"
 if env -u SOURCE_DATE_EPOCH bash "$pack" "${args[@]}" --no-ebpf 2>"$TMP_DIR/error"; then
@@ -66,24 +78,42 @@ for archive in "$TMP_DIR"/dist-x86/*; do
   cmp "$archive" "$export_dir/dist/${archive##*/}"
 done
 
+for kind in extra missing tampered symlink; do
+  bad="$TMP_DIR/inventory-$kind"
+  cp -R "$TMP_DIR/dist-x86" "$bad"
+  case "$kind" in
+    extra) touch "$bad/unexpected.ipk" ;;
+    missing) rm "$bad"/*.ipk ;;
+    tampered) printf X >> "$bad/uarf-v0.1.0-git.abc1234-x86_64-unknown-linux-musl.inventory.json" ;;
+    symlink) ln -s "$FAKE_BIN" "$bad/extra" ;;
+  esac
+  if verify_x86 "$bad" >"$TMP_DIR/out" 2>&1; then
+    echo "FAIL: accepted $kind inventory" >&2
+    exit 1
+  fi
+  echo "[test_package_release] rejected $kind inventory"
+done
+
 # Corrupt each container independently, keeping the executable's content intact.
 for kind in bundle ipk; do
   bad="$TMP_DIR/bad-$kind"
   cp -R "$TMP_DIR/dist-x86" "$bad"
-  mkdir "$bad/data"
+  mkdir "$TMP_DIR/work-$kind"
+  work="$TMP_DIR/work-$kind"
+  mkdir "$work/data"
   bundles=("$bad"/*.tar.gz)
   packages=("$bad"/*.ipk)
   if [ "$kind" = bundle ]; then
-    tar --same-permissions -xzf "$bad"/*.tar.gz -C "$bad/data"
-    chmod 0700 "$bad"/data/*/uarf-core
-    tar -czf "${bundles[0]}" -C "$bad/data" .
+    tar --same-permissions -xzf "$bad"/*.tar.gz -C "$work/data"
+    chmod 0700 "$work"/data/*/uarf-core
+    tar -czf "${bundles[0]}" -C "$work/data" .
   else
-    mkdir "$bad/outer"
-    tar --same-permissions -xzf "$bad"/*.ipk -C "$bad/outer"
-    tar --same-permissions -xzf "$bad/outer/data.tar.gz" -C "$bad/data"
-    chmod 0700 "$bad/data/usr/bin/uarf-core"
-    tar -czf "$bad/outer/data.tar.gz" -C "$bad/data" .
-    tar -czf "${packages[0]}" -C "$bad/outer" ./debian-binary ./control.tar.gz ./data.tar.gz
+    mkdir "$work/outer"
+    tar --same-permissions -xzf "$bad"/*.ipk -C "$work/outer"
+    tar --same-permissions -xzf "$work/outer/data.tar.gz" -C "$work/data"
+    chmod 0700 "$work/data/usr/bin/uarf-core"
+    tar -czf "$work/outer/data.tar.gz" -C "$work/data" .
+    tar -czf "${packages[0]}" -C "$work/outer" ./debian-binary ./control.tar.gz ./data.tar.gz
   fi
   if verify_x86 "$bad" 2>"$TMP_DIR/error"; then
     echo "FAIL: wrong $kind mode accepted" >&2
@@ -126,6 +156,13 @@ if bash "$ROOT/scripts/verify_package_release.sh" \
   exit 1
 fi
 
+if bash "$ROOT/scripts/package_release.sh" --target aarch64-unknown-linux-musl \
+    --version 0.1.0 --bin "$FAKE_BIN" --ebpf "$FAKE_EBPF" --out-dir "$TMP_DIR/swapped" >"$TMP_DIR/swap.log" 2>&1; then
+  echo "FAIL: wrong architecture accepted" >&2
+  exit 1
+fi
+grep -q "core target mismatch" "$TMP_DIR/swap.log"
+fixture_elf "$FAKE_BIN" 2 183
 # 2. aarch64 dual-ipk (aarch64_generic + aarch64_cortex-a53) with eBPF
 bash "$ROOT/scripts/package_release.sh" \
   --target aarch64-unknown-linux-musl \
@@ -140,6 +177,7 @@ bash "$ROOT/scripts/verify_package_release.sh" \
   --ebpf "$FAKE_EBPF" \
   --dist-dir "$TMP_DIR/dist-aarch64"
 
+fixture_elf "$FAKE_BIN" 1 8
 # 3. mipsel auto-forces NO_EBPF=1 even if --ebpf is supplied
 bash "$ROOT/scripts/package_release.sh" \
   --target mipsel-unknown-linux-musl \

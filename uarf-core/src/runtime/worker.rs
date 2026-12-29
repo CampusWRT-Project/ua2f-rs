@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use uarf_common::{ConnMark, DESYNC_REORDER_SO_MARK, UARF_RESERVED_MARK_MASK};
 
-use crate::cache::SessionTable;
+use crate::cache::{AdmissionOutcome, RefusalReason, SessionTable, Start};
 use crate::checksum::update_tcp_checksum_incremental;
 use crate::config::Config;
 use crate::http_dfa::{fill_ua_replacement, looks_like_http_start, FlowVerdict, UaSpan};
@@ -14,13 +14,15 @@ use crate::l3_desync::{
 };
 use crate::netlink::{NfqPacketView, NfqSocket, QueueError};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, IpFamily, TCP_RST};
-use crate::stats_export::{UaSampleTable, MAX_UA_SAMPLE_LEN};
+use crate::runtime::sample::{UaSampleTable, MAX_UA_SAMPLE_LEN};
+use crate::session_key::Tuple;
+use crate::tcp_stream::SegmentOutcome;
 use crate::{
     compute_desired_connmark, resolve_verdict_after_reorder, split_connmark, MarkUpdate,
     ReorderStatus, RuntimeStats, SHUTDOWN,
 };
 
-pub(super) struct Worker {
+pub(crate) struct Worker {
     pub queue_num: u16,
     pub cfg: Config,
     pub sessions: Arc<SessionTable>,
@@ -29,10 +31,14 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn run(self, mut sock: NfqSocket) {
+    pub fn run(self, mut sock: NfqSocket, ready: std::sync::mpsc::SyncSender<u16>) {
         let queue_num = self.queue_num;
         let stats = Arc::clone(&self.stats);
         let mut process = self.packet_handler();
+        if ready.send(queue_num).is_err() {
+            return;
+        }
+        drop(ready);
         let mut receive_log = crate::RateLimit::default();
         let mut verdict_log = crate::RateLimit::default();
         while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -49,7 +55,6 @@ impl Worker {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     QueueError::Verdict(e) => {
-                        stats.verdict_errors.fetch_add(1, Ordering::Relaxed);
                         if verdict_log.allow() {
                             eprintln!("[uarf-core q={queue_num}] verdict delivery error: {e}");
                         }
@@ -117,8 +122,9 @@ impl Worker {
             }
 
             let tcp_info = parse_tcp_from_ip(pkt, ip);
+            let ct_mark = view.ct.mark.unwrap_or_default();
             let (preserved_mark, cur_mark) =
-                split_connmark(view.ct_mark, view.skb_mark, cfg.preserve_mark_mask);
+                split_connmark(ct_mark, view.skb_mark, cfg.preserve_mark_mask);
 
             // Defense-in-depth: honor bypass_intranet on original-direction packets even if
             // redirected here via fragmentation or non-standard nftables rules.
@@ -217,28 +223,49 @@ impl Worker {
             if cfg.no_ua && cfg.pkt_cfg.desync_reorder == 0 {
                 return (false, None, modified_len);
             }
-            let conn_id = info.connection_id(view.ct_id, pkt);
-            let is_syn = info.tcp_flags & 0x12 == 0x02;
-            if is_syn && !cfg.no_ua {
-                sessions.with_session(
-                    conn_id,
-                    || true,
-                    |session| session.http_stream().observe_syn(info.seq).then_some(()),
-                );
+            if view.reply || is_reply_synack {
+                return (false, None, modified_len);
             }
-            // Keep FIN history until conntrack destruction: data may still retransmit.
+            let observed = Tuple::from_packet(&info, pkt);
+            if view
+                .ct
+                .original
+                .is_some_and(|orig| orig.family != observed.family || orig.proto != observed.proto)
+            {
+                stats.malformed_ct.fetch_add(1, Ordering::Relaxed);
+                return (true, None, None);
+            }
+            let identity = view.ct.identity(observed);
+            let mark_valid =
+                view.ct.original.is_some() && view.ct.mark.is_some() && view.ct.id.is_some();
+            let is_syn = info.tcp_flags & 0x12 == 0x02;
+            let payload_seq = info.seq.wrapping_add(u32::from(is_syn));
+            // FIN retains replay. Empty RST is a teardown, never a new admission.
             if info.payload_len == 0 {
                 stats.empty_payload_fastpath.fetch_add(1, Ordering::Relaxed);
-                if (info.tcp_flags & TCP_RST) != 0 {
-                    sessions.remove(conn_id);
+                if info.tcp_flags & TCP_RST != 0 {
+                    if sessions.remove(identity, None) {
+                        stats.reset_removed.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if is_syn && !cfg.no_ua {
+                    let (decision, _) = sessions.with_session(
+                        identity,
+                        payload_seq,
+                        Start::Syn,
+                        || true,
+                        |session| session.http_stream().observe_syn(info.seq).then_some(()),
+                    );
+                    if refused(&stats, decision) {
+                        return (true, None, None);
+                    }
                 }
                 return (false, None, modified_len);
             }
 
             // Compare only fields owned by this configuration. A route change
             // can require a mark update even when the HTTP class is unchanged.
-            let current = view.ct_mark & (cfg.preserve_mark_mask | UARF_RESERVED_MARK_MASK);
-            if !cfg.no_ua && cur_mark == ConnMark::NotHttp {
+            let current = ct_mark & (cfg.preserve_mark_mask | UARF_RESERVED_MARK_MASK);
+            if !cfg.no_ua && !is_syn && mark_valid && cur_mark == ConnMark::NotHttp {
                 let mark = preserved_mark | ConnMark::NOT_HTTP;
                 return (false, (current != mark).then_some(mark), modified_len);
             }
@@ -262,10 +289,14 @@ impl Worker {
             let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
             let mut can_reorder = false;
             let mut offset = None;
-            let verdict = sessions.with_session(
-                conn_id,
+            let mut segment = None;
+            let (decision, result) = sessions.with_session(
+                identity,
+                payload_seq,
+                if is_syn { Start::Syn } else { Start::Payload },
                 || {
                     cfg.no_ua
+                        || is_syn
                         || (cur_mark == ConnMark::Unclassified
                             && looks_like_http_start(payload_slice))
                 },
@@ -281,14 +312,30 @@ impl Worker {
                         return Some(FlowVerdict::NeedMore);
                     }
                     let stream = session.http_stream();
-                    let payload_seq = info.seq.wrapping_add(is_syn as u32);
+                    if is_syn && !stream.observe_syn(info.seq) {
+                        return None;
+                    }
                     offset = stream.sequence_offset(payload_seq);
-                    stream.feed_segment(payload_seq, payload_slice, &mut spans)
+                    stream.observe_segment(
+                        payload_seq,
+                        payload_slice,
+                        &mut spans,
+                        segment.insert(SegmentOutcome::default()),
+                    )
                 },
             );
-            let Some(verdict) = verdict else {
+            if refused(&stats, decision) {
+                return (true, None, None);
+            }
+            if let Some(event) = segment {
+                stats.record_segment(event);
+            }
+            let Some((incarnation, verdict)) = result else {
                 if cfg.verbose && packet_log.allow() {
-                    eprintln!("[uarf-core q={queue_num}] stream drop: ct={conn_id} seq={} len={} offset={offset:?}", info.seq, info.payload_len);
+                    eprintln!(
+                        "[uarf-core q={queue_num}] stream drop: len={} offset={offset:?}",
+                        info.payload_len
+                    );
                 }
                 return (true, None, None);
             };
@@ -386,18 +433,15 @@ impl Worker {
                                         drop_original = true;
                                         modified_len = None;
                                         stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
-                                        let remaining = sessions.with_session(
-                                            conn_id,
-                                            || false,
-                                            |session| {
-                                                Some(session.reorder.commit_desync_reorder(
+                                        let remaining =
+                                            sessions.update(identity, incarnation, |session| {
+                                                session.reorder.commit_desync_reorder(
                                                     info.seq,
                                                     info.payload_len,
                                                     cfg.pkt_cfg.desync_reorder_bytes,
                                                     cfg.pkt_cfg.desync_reorder_packets,
-                                                ))
-                                            },
-                                        );
+                                                )
+                                            });
                                         reorder = if remaining == Some(true) {
                                             ReorderStatus::BudgetRemaining
                                         } else {
@@ -424,8 +468,13 @@ impl Worker {
             }
 
             let verdict = resolve_verdict_after_reorder(verdict, reorder);
-            if matches!(verdict, FlowVerdict::NotHttp) {
-                sessions.remove(conn_id);
+            if matches!(verdict, FlowVerdict::NotHttp)
+                && sessions.remove(identity, Some(incarnation))
+            {
+                stats.terminal_removed.fetch_add(1, Ordering::Relaxed);
+            }
+            if !mark_valid {
+                return (drop_original, None, modified_len);
             }
             let desired_mark = match compute_desired_connmark(verdict, current, preserved_mark) {
                 Some(MarkUpdate::NotHttp(m)) => {
@@ -442,4 +491,22 @@ impl Worker {
             (drop_original, desired_mark, modified_len)
         }
     }
+}
+
+fn refused(stats: &RuntimeStats, outcome: AdmissionOutcome) -> bool {
+    let counter = match outcome {
+        AdmissionOutcome::Existing => &stats.existing,
+        AdmissionOutcome::Admitted => &stats.admitted,
+        AdmissionOutcome::Refused(reason) => {
+            stats.admission_refused.fetch_add(1, Ordering::Relaxed);
+            match reason {
+                RefusalReason::Capacity => &stats.capacity_refused,
+                RefusalReason::Pressure => &stats.pressure_refused,
+                RefusalReason::Ambiguous => &stats.ambiguous_refused,
+                RefusalReason::Ineligible => &stats.ineligible_refused,
+            }
+        }
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    matches!(outcome, AdmissionOutcome::Refused(_))
 }

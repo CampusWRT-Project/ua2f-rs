@@ -92,6 +92,7 @@ jobs:
           if [ -f openwrt/uarf/files/uarf-ebpf ]; then
             COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
           fi
+          test -n "$COMMITTED_SHA"
           cargo run --locked -p xtask -- build-ebpf --release
           file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
           if [ -n "$COMMITTED_SHA" ]; then
@@ -99,7 +100,8 @@ jobs:
             echo "Built uarf-ebpf SHA256:     ${BUILT_SHA}"
             echo "Committed uarf-ebpf SHA256: ${COMMITTED_SHA}"
             if [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then
-              echo "::warning::Committed openwrt/uarf/files/uarf-ebpf differs from freshly built bytecode; update it before OpenWrt packaging."
+              echo "::error::Unreviewed bytecode drift"
+              exit 1
             fi
           fi
 
@@ -254,7 +256,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.target }}
-          path: dist/*
+          path: dist/
           if-no-files-found: error
           retention-days: 14
 
@@ -265,24 +267,35 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - name: Download all target packages
         uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
-          merge-multiple: true
-          path: release-assets
+          merge-multiple: false
+          path: incoming
 
-      - name: Generate SHA256SUMS
+      - name: Reconcile every target and inventory against the checked-out commit
+        id: inventory
         run: |
-          cd release-assets
-          sha256sum *.tar.gz *.ipk | sort -k2 > SHA256SUMS
-          cat SHA256SUMS
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' uarf-core/Cargo.toml)-git.${GITHUB_SHA::7}"
+          fi
+          python3 scripts/release_inventory.py incoming "$version" --consolidate release-assets > paths.txt
+          {
+            echo 'files<<END'
+            cat paths.txt
+            echo END
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload consolidated Actions artifact
         uses: actions/upload-artifact@v7
         with:
           name: uarf-packages
-          path: release-assets/*
+          path: ${{ steps.inventory.outputs.files }}
           if-no-files-found: error
           retention-days: 30
 
@@ -290,6 +303,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: release-assets/*
+          files: ${{ steps.inventory.outputs.files }}
           generate_release_notes: true
           fail_on_unmatched_files: true

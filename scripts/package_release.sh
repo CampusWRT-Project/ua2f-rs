@@ -140,6 +140,10 @@ case "$TARGET" in
 esac
 
 mkdir -p "$OUT_DIR"
+if [ -L "$OUT_DIR" ] || [ -n "$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+  echo "Release staging directory must be empty and link-free" >&2
+  exit 1
+fi
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -201,7 +205,7 @@ build_ipk() {
   cat > "$ctrl_dir/control" <<EOF
 Package: uarf
 Version: ${CLEAN_VER}
-Depends: libc, kmod-nft-queue, kmod-nf-conntrack-netlink, kmod-nft-offload
+Depends: libc, jsonfilter, kmod-nft-queue, kmod-nf-conntrack-netlink, kmod-nft-offload
 Section: net
 Category: Network
 Architecture: ${opkg_arch}
@@ -246,3 +250,7 @@ EOF
 for arch in "${OPKG_ARCHS[@]}"; do
   build_ipk "$arch"
 done
+
+inventory_args=()
+if [ "$NO_EBPF" = 1 ]; then inventory_args+=(--no-ebpf); fi
+python3 "$ROOT/scripts/release_inventory.py" "$OUT_DIR" "$CLEAN_VER" --target "$TARGET" "${inventory_args[@]}"

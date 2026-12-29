@@ -1,3 +1,7 @@
+mod attrs;
+use crate::session_key::Conntrack;
+use attrs::parse_ct_attrs;
+use std::sync::atomic::Ordering::Relaxed;
 mod conntrack;
 mod startup;
 pub use conntrack::ConntrackDestroyListener;
@@ -150,7 +154,7 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32, timeout: libc::timeval) -> io::Resu
 
     // SAFETY: The fresh descriptor is nonnegative and has no previous Rust owner.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    // A blocking receiver could prevent shutdown. Buffer sizing below is best effort.
+    // A blocking receiver could prevent shutdown. Buffer sizing is verified before bind.
     // SAFETY: timeout is a live timeval. The descriptor remains owned through the call.
     if unsafe {
         libc::setsockopt(
@@ -183,10 +187,17 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32, timeout: libc::timeval) -> io::Resu
     };
     // Keep ENOBUFS visible to both queue and destroy-event consumers.
     // SO_RCVBUF is capped by rmem_max. Only use it if the privileged option failed.
-    if let Err(err) = tune(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, rcvbuf_bytes)
-        .or_else(|_| tune(libc::SOL_SOCKET, libc::SO_RCVBUF, rcvbuf_bytes))
+    tune(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, rcvbuf_bytes)
+        .or_else(|_| tune(libc::SOL_SOCKET, libc::SO_RCVBUF, rcvbuf_bytes))?;
+    if receive_grant(fd)?
+        != rcvbuf_bytes
+            .checked_mul(2)
+            .ok_or(io::ErrorKind::InvalidInput)?
     {
-        eprintln!("[uarf-core] using default netlink receive buffer: {err}");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SO_RCVBUF outside approved grant",
+        ));
     }
 
     // SAFETY: A zeroed sockaddr_nl has valid integer fields and clears the reserved padding.
@@ -209,6 +220,28 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32, timeout: libc::timeval) -> io::Resu
     Ok(socket)
 }
 
+fn receive_grant(fd: RawFd) -> io::Result<i32> {
+    let mut value = 0i32;
+    let mut len = mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: len describes the live writable option value and the socket is borrowed.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != mem::size_of_val(&value) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
+
 fn send_to_kernel(fd: RawFd, data: &[u8]) -> io::Result<()> {
     // SAFETY: Zero is valid for every sockaddr_nl field and addresses kernel port zero.
     let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
@@ -229,6 +262,8 @@ fn send_to_kernel(fd: RawFd, data: &[u8]) -> io::Result<()> {
     };
     if n < 0 {
         Err(io::Error::last_os_error())
+    } else if n as usize != data.len() {
+        Err(io::ErrorKind::WriteZero.into())
     } else {
         Ok(())
     }
@@ -264,8 +299,9 @@ fn parse_ack(buf: &[u8], seq: u32) -> io::Result<()> {
 /// Parsed view into a received `NFQNL_MSG_PACKET` inside the worker's reusable receive buffer.
 pub struct NfqPacketView {
     pub packet_id: u32,
-    pub ct_id: Option<u32>,
-    pub ct_mark: u32,
+    pub ct: Conntrack,
+    pub reply: bool,
+    pub malformed: bool,
     pub skb_mark: u32,
     pub payload_range: Option<(usize, usize)>,
     pub original_len: Option<u32>,
@@ -366,9 +402,14 @@ pub struct NfqSocket {
 }
 
 impl NfqSocket {
-    pub fn open(queue_num: u16, queue_maxlen: u32, copy_range: u32) -> io::Result<Self> {
+    pub fn open(
+        queue_num: u16,
+        queue_maxlen: u32,
+        copy_range: u32,
+        request: i32,
+    ) -> io::Result<Self> {
         let fd = open_nf_netlink_socket(
-            2 * 1024 * 1024,
+            request,
             libc::timeval {
                 tv_sec: 0,
                 tv_usec: 250_000,
@@ -384,6 +425,21 @@ impl NfqSocket {
         };
         sock.configure(queue_maxlen, copy_range)?;
         Ok(sock)
+    }
+
+    pub fn binding(&self) -> io::Result<(u32, i32)> {
+        let fd = self.fd.as_raw_fd();
+        // SAFETY: sockaddr_nl consists of integer fields and reserved zeroed padding.
+        let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
+        let mut len = mem::size_of_val(&addr) as libc::socklen_t;
+        // SAFETY: addr is writable for exactly len bytes and fd remains owned.
+        if unsafe { libc::getsockname(fd, (&raw mut addr).cast(), &mut len) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len as usize != mem::size_of_val(&addr) || addr.nl_pid == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((addr.nl_pid, receive_grant(fd)?))
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -487,61 +543,78 @@ impl NfqSocket {
                 "oversized NFQUEUE netlink datagram",
             )));
         }
-        let mut offset = 0usize;
+        let result = self.dispatch(total_len, &mut handler, stats);
+        result.map(|()| true)
+    }
 
-        while offset + 20 <= total_len {
-            let nlmsg_len = u32::from_ne_bytes([
-                self.recv_buf[offset],
-                self.recv_buf[offset + 1],
-                self.recv_buf[offset + 2],
-                self.recv_buf[offset + 3],
-            ]) as usize;
-            if nlmsg_len < 20 || nlmsg_len > total_len - offset {
+    fn dispatch<F>(
+        &mut self,
+        total: usize,
+        handler: &mut F,
+        stats: &crate::RuntimeStats,
+    ) -> Result<(), QueueError>
+    where
+        F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
+    {
+        let mut offset = 0;
+        let mut failure = None;
+        while offset < total {
+            let base = offset;
+            let data = &self.recv_buf[base..total];
+            let Some(header) = data.first_chunk::<20>() else {
+                stats.unknown_tails.fetch_add(1, Relaxed);
+                return Err(QueueError::Receive(io::ErrorKind::InvalidData.into()));
+            };
+            let len = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            // The last skb payload can end exactly at nlmsg_len. Padding
+            // aligns a following message and is not itself payload.
+            if len < 20 || (len != data.len() && nlmsg_align(len) > data.len()) {
+                stats.unknown_tails.fetch_add(1, Relaxed);
                 return Err(QueueError::Receive(io::ErrorKind::InvalidData.into()));
             }
-            let nlmsg_type =
-                u16::from_ne_bytes([self.recv_buf[offset + 4], self.recv_buf[offset + 5]]);
-
-            if nlmsg_type == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET) {
-                let view =
-                    parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20)
-                        .ok_or_else(|| QueueError::Receive(io::ErrorKind::InvalidData.into()))?;
-                let pkt_id = view.packet_id;
-                let payload_range = view.payload_range;
-                if !view.complete_payload(&self.recv_buf) {
-                    // Accepting an incomplete copy could leak UA; replacing
-                    // it would truncate the kernel skb. Neither is safe.
-                    self.send_verdict(pkt_id, NF_DROP, None, None)
-                        .map_err(QueueError::Verdict)?;
-                    stats
-                        .verdicts_sent
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    offset += nlmsg_align(nlmsg_len);
-                    continue;
+            offset += nlmsg_align(len).min(data.len());
+            let kind = u16::from_ne_bytes([header[4], header[5]]);
+            let view = if kind == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET)
+                && header[18..20] == self.queue_num.to_be_bytes()
+            {
+                parse_nfq_packet(&data[20..len], base + 20)
+            } else {
+                None
+            };
+            let Some(view) = view else {
+                stats.receive_errors.fetch_add(1, Relaxed);
+                continue;
+            };
+            stats.packets_received.fetch_add(1, Relaxed);
+            let id = view.packet_id;
+            let (verdict, mark, replacement) = if view.malformed {
+                stats.malformed_drops.fetch_add(1, Relaxed);
+                (NF_DROP, None, None)
+            } else if !view.complete_payload(&self.recv_buf) {
+                stats.incomplete_copy_drops.fetch_add(1, Relaxed);
+                (NF_DROP, None, None)
+            } else {
+                stats.handler_entries.fetch_add(1, Relaxed);
+                let payload = view.payload_range;
+                let (drop_pkt, mark, modified) = handler(&mut self.recv_buf, view);
+                let range = modified.and_then(|len| replacement_range(payload, len));
+                if drop_pkt || modified.is_some() && range.is_none() {
+                    (NF_DROP, mark, None)
+                } else {
+                    (NF_ACCEPT, mark, range)
                 }
-                let (drop_pkt, new_ct_mark, modified_len) = handler(&mut self.recv_buf[..], view);
-
-                let mod_range = modified_len.and_then(|len| replacement_range(payload_range, len));
-                let drop_pkt = drop_pkt || (modified_len.is_some() && mod_range.is_none());
-                let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
-                self.send_verdict(
-                    pkt_id,
-                    verdict,
-                    new_ct_mark,
-                    if drop_pkt { None } else { mod_range },
-                )
-                .map_err(QueueError::Verdict)?;
-                stats
-                    .verdicts_sent
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            if let Err(e) = self.send_verdict(id, verdict, mark, replacement) {
+                stats.verdict_errors.fetch_add(1, Relaxed);
+                failure = Some(QueueError::Verdict(e));
+            } else {
+                stats.verdicts_sent.fetch_add(1, Relaxed);
+                if verdict == NF_DROP {
+                    stats.drops_sent.fetch_add(1, Relaxed);
+                }
             }
-
-            offset += nlmsg_align(nlmsg_len);
         }
-        if offset < total_len {
-            return Err(QueueError::Receive(io::ErrorKind::InvalidData.into()));
-        }
-        Ok(true)
+        failure.map_or(Ok(()), Err)
     }
 
     fn send_verdict(
@@ -627,6 +700,8 @@ impl NfqSocket {
         let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, 0) };
         if n < 0 {
             Err(io::Error::last_os_error())
+        } else if n as usize != total_nl_len {
+            Err(io::ErrorKind::WriteZero.into())
         } else {
             Ok(())
         }
@@ -657,72 +732,51 @@ impl Drop for NfqSocket {
 }
 
 fn parse_nfq_packet(attrs: &[u8], base_offset: usize) -> Option<NfqPacketView> {
-    let mut pos = 0usize;
     let mut packet_id = None;
-    let mut ct_id = None;
-    let mut ct_mark = 0u32;
-    let mut skb_mark = 0u32;
+    let mut ct = None;
+    let mut skb_mark = None;
     let mut payload_range = None;
     let mut original_len = None;
-
-    while pos + 4 <= attrs.len() {
-        let nla_len = u16::from_ne_bytes([attrs[pos], attrs[pos + 1]]) as usize;
-        let nla_type = u16::from_ne_bytes([attrs[pos + 2], attrs[pos + 3]]) & NLA_TYPE_MASK;
-        if nla_len < 4 || pos + nla_len > attrs.len() {
-            break;
-        }
-        let val = &attrs[pos + 4..pos + nla_len];
-        match nla_type {
-            NFQA_PACKET_HDR if val.len() >= 4 => {
-                packet_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+    let mut reply = None;
+    let mut bad = false;
+    let mut pos = base_offset;
+    let malformed = attrs::visit(attrs, |kind, v| {
+        let start = pos + 4;
+        pos += nla_align(v.len() + 4);
+        let number = || Some(u32::from_be_bytes(v.try_into().ok()?));
+        match kind {
+            NFQA_PACKET_HDR => {
+                if packet_id.is_some() {
+                    bad = true;
+                    return None;
+                }
+                packet_id = Some(u32::from_be_bytes(*v.first_chunk()?));
             }
-            NFQA_MARK if val.len() >= 4 => {
-                skb_mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+            NFQA_MARK if skb_mark.is_none() => skb_mark = Some(number()?),
+            NFQA_PAYLOAD if payload_range.is_none() => {
+                payload_range = Some((start, start + v.len()))
             }
-            NFQA_PAYLOAD => {
-                payload_range = Some((base_offset + pos + 4, base_offset + pos + nla_len));
-            }
-            NFQA_CT => {
-                parse_ct_attrs(val, &mut ct_id, &mut ct_mark);
-            }
-            NFQA_CAP_LEN if val.len() >= 4 => {
-                original_len = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
-            }
+            NFQA_CT if ct.is_none() => ct = Some(parse_ct_attrs(v)?),
+            12 if reply.is_none() => reply = Some(number()? >= 3),
+            NFQA_CAP_LEN if original_len.is_none() => original_len = Some(number()?),
+            NFQA_MARK | NFQA_PAYLOAD | NFQA_CT | 12 | NFQA_CAP_LEN => return None,
             _ => {}
         }
-        pos += nla_align(nla_len);
+        Some(())
+    })
+    .is_none();
+    if bad {
+        return None;
     }
-
     Some(NfqPacketView {
         packet_id: packet_id?,
-        ct_id,
-        ct_mark,
-        skb_mark,
+        ct: ct.unwrap_or_default(),
+        reply: reply.unwrap_or(false),
+        malformed,
+        skb_mark: skb_mark.unwrap_or(0),
         payload_range,
         original_len,
     })
-}
-
-fn parse_ct_attrs(attrs: &[u8], ct_id: &mut Option<u32>, ct_mark: &mut u32) {
-    let mut pos = 0usize;
-    while pos + 4 <= attrs.len() {
-        let nla_len = u16::from_ne_bytes([attrs[pos], attrs[pos + 1]]) as usize;
-        let nla_type = u16::from_ne_bytes([attrs[pos + 2], attrs[pos + 3]]) & NLA_TYPE_MASK;
-        if nla_len < 4 || pos + nla_len > attrs.len() {
-            break;
-        }
-        let val = &attrs[pos + 4..pos + nla_len];
-        match nla_type {
-            CTA_MARK if val.len() >= 4 => {
-                *ct_mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-            }
-            CTA_ID if val.len() >= 4 => {
-                *ct_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
-            }
-            _ => {}
-        }
-        pos += nla_align(nla_len);
-    }
 }
 
 #[cfg(test)]

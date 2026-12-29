@@ -7,7 +7,7 @@ PKG_VERSION:=0.1.1
 PKG_RELEASE:=3
 
 LUCI_TITLE:=LuCI support for UARF
-LUCI_DEPENDS:=+luci-base +uarf
+LUCI_DEPENDS:=+luci-base +uarf +rpcd-mod-ucode +ucode-mod-fs
 LUCI_PKGARCH:=all
 
 PKG_LICENSE:=MIT

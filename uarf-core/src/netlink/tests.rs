@@ -302,3 +302,93 @@ fn receive_and_verdict_failures_are_distinct() {
     ));
     assert_eq!(crate::counter_value(&stats.verdicts_sent), 0);
 }
+
+#[test]
+fn kernel_receive_buffer_readback_matches_linux_grant() {
+    let socket = open_nf_netlink_socket(
+        262144,
+        libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        },
+    )
+    .unwrap();
+    let granted = receive_grant(socket.as_raw_fd()).unwrap();
+    assert_eq!(granted, 524288);
+    println!("SO_RCVBUF requested=262144 granted={granted}");
+}
+
+#[test]
+fn batch_continues_after_local_failure_and_reconciles() {
+    let (mut socket, peer) = startup_pair();
+    let stats = crate::RuntimeStats::new();
+    let mut batch = Vec::new();
+    for (cap, malformed) in [
+        (Some(100), false),
+        (None, true),
+        (None, false),
+        (None, false),
+    ] {
+        let mut packet = packet_message(40, false, cap);
+        packet[4..6].copy_from_slice(&((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET).to_ne_bytes());
+        if malformed {
+            packet.extend_from_slice(&[2, 0, 0, 0]);
+            let n = packet.len() as u32;
+            packet[..4].copy_from_slice(&n.to_ne_bytes());
+        }
+        batch.extend(packet);
+    }
+    peer.send(&batch).unwrap();
+    let mut calls = 0;
+    assert!(matches!(
+        socket.recv_batch(
+            |_, _| {
+                calls += 1;
+                (false, None, None)
+            },
+            &stats
+        ),
+        Err(QueueError::Verdict(_))
+    ));
+    let data = stats.snapshot();
+    assert_eq!(calls, 2);
+    assert_eq!(data["packets_received"], 4);
+    assert_eq!(data["incomplete_copy_drops"], 1);
+    assert_eq!(data["malformed_drops"], 1);
+    assert_eq!(data["handler_entries"], 2);
+    assert_eq!(data["verdict_errors"], 4);
+    assert_eq!(data["verdicts_sent"], 0);
+    println!("ids=4 incomplete=1 malformed=1 handlers={calls} failed_sends=4");
+}
+
+#[test]
+fn final_skb_needs_no_padding_but_partial_headers_are_rejected() {
+    let (mut socket, _peer) = startup_pair();
+    for size in [41, 42, 43] {
+        let mut frame = packet_message(size, false, None);
+        frame.truncate(frame.len() - (4 - size % 4));
+        let n = frame.len();
+        frame[..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        frame[4..6].copy_from_slice(&((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET).to_ne_bytes());
+        socket.recv_buf[..n].copy_from_slice(&frame);
+        let stats = crate::RuntimeStats::default();
+        let mut hits = 0;
+        assert!(matches!(
+            socket.dispatch(
+                n,
+                &mut |_, _| {
+                    hits += 1;
+                    (false, None, None)
+                },
+                &stats
+            ),
+            Err(QueueError::Verdict(_))
+        ));
+        assert_eq!(hits, 1);
+        assert!(matches!(
+            socket.dispatch(n - 1, &mut |_, _| unreachable!(), &stats),
+            Err(QueueError::Receive(_))
+        ));
+        assert_eq!(stats.snapshot()["unknown_tails"], 1);
+    }
+}

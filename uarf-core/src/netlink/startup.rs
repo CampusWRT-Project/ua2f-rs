@@ -90,6 +90,9 @@ impl NfqSocket {
                 }
                 let view =
                     parse_nfq_packet(&data[20..len], 20).ok_or(io::ErrorKind::InvalidData)?;
+                if view.malformed {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 self.accept_startup(view.packet_id)?;
             }
             offset += nlmsg_align(len);

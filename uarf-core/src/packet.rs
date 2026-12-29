@@ -32,33 +32,6 @@ pub struct TcpPacketInfo {
     pub tcp_flags: u8,
 }
 
-impl TcpPacketInfo {
-    pub fn connection_id(&self, ct_id: Option<u32>, packet: &[u8]) -> u32 {
-        ct_id.unwrap_or_else(|| {
-            let addresses = if self.dst_key.is_ipv6 != 0 {
-                &packet[8..40]
-            } else {
-                &packet[12..20]
-            };
-            hash_flow_bytes(addresses, &packet[self.tcp_offset..self.tcp_offset + 4])
-        })
-    }
-}
-
-#[inline]
-fn hash_flow_bytes(addresses: &[u8], ports: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in addresses.iter().chain(ports) {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    if h == 0 {
-        1
-    } else {
-        h
-    }
-}
-
 /// Parses a raw IPv4 or IPv6 packet header from NFQUEUE (`NFQA_PAYLOAD`), walking IPv6 extension headers.
 pub fn parse_ip_packet(buf: &[u8]) -> Option<IpPacketInfo> {
     if buf.is_empty() {
@@ -525,8 +498,8 @@ mod tests {
         assert_eq!(info.payload_len, 4);
         assert_eq!(info.seq, 0x1122_3344);
         assert_eq!(info.tcp_flags, 0x02);
-        assert_ne!(info.connection_id(None, &tcp_pkt), 0);
-        assert_eq!(info.connection_id(Some(7), &[]), 7);
+        let tuple = crate::session_key::Tuple::from_packet(&info, &tcp_pkt);
+        assert_eq!((tuple.src, tuple.dst, tuple.family), (src, dst, 6));
     }
 
     #[test]

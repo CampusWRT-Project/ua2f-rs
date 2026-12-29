@@ -11,7 +11,7 @@ const viewFile = path.join(__dirname, '../openwrt/luci-app-uarf/htdocs',
     'luci-static/resources/view/uarf.js');
 const source = fs.readFileSync(viewFile, 'utf8');
 
-function loadForm(serviceList = async () => ({})) {
+function loadForm(summary = async () => ({}), editable = true) {
   const options = {};
   const callbacks = new Set();
   const attached = new Set();
@@ -37,23 +37,28 @@ function loadForm(serviceList = async () => ({})) {
       children,
       replaceChildren(child) { this.children = [child]; },
     }),
-    L: {resolveDefault: (promise, fallback) => promise.catch(() => fallback)},
-    rpc: {declare: () => serviceList},
+    L: {hasViewPermission: () => editable, resolveDefault: (promise, fallback) => promise.catch(() => fallback)},
+    rpc: {declare: spec => {
+      assert.equal(spec.object, 'luci.uarf');
+      assert.equal(spec.method, 'summary_v2');
+      assert.equal(spec.params, undefined);
+      return summary;
+    }},
     document: {body: {contains: element => attached.has(element)}},
     poll: {add: fn => callbacks.add(fn), remove: fn => callbacks.delete(fn)},
     view: {extend: obj => obj},
     widgets: {},
     form: {Map: FormMap, TypedSection: 'typed'},
   });
-  view.render();
-  return {options, status, callbacks, attached};
+  const bar = view.render();
+  return {bar, options, status, callbacks, attached};
 }
 
 test('queue fields agree on canonical numbers and the last queue', () => {
   const {options: {queue_start: start, queues}} = loadForm();
   for (const [first, count, ok] of [
-    ['0', '1', true], ['65535', '1', true], ['65520', '16', true],
-    ['65521', '16', false], ['1', '17', false], ['0', '0', false],
+    ['0', '1', true], ['65535', '1', true], ['65532', '4', true],
+    ['65533', '4', false], ['1', '5', false], ['1', '17', false], ['0', '0', false],
     ['01', '1', false], ['2x', '1', false], ['10', '02', false],
   ]) {
     start.input = first;
@@ -88,7 +93,7 @@ test('a late poll cannot update or remove a replacement view', async () => {
   attached.delete(oldBar);
   const nextBar = status.render();
   attached.add(nextBar);
-  resolve({uarf: {instances: {daemon: {running: true}}}});
+  resolve({schema_version: 2, state: 'running'});
   await request;
   await oldPoll();
   assert.equal(nextBar.children[0].children, 'Collecting data…');
@@ -104,16 +109,12 @@ test('a late poll cannot update or remove a replacement view', async () => {
 
 test('RPC errors, stopped services and managed workers have distinct labels', async () => {
   const denied = async () => { throw new Error('denied'); };
-  const services = command => ({campusguard: {instances: {
-    worker: {running: true, command: [command]},
-  }}});
   for (const [list, expected] of [
     [denied, 'STATUS UNAVAILABLE'],
-    [name => name === 'uarf' ? Promise.resolve({}) : denied(), 'STATUS UNAVAILABLE'],
-    [async () => ({}), 'NOT RUNNING'],
-    [async () => services('/lib/campusguard/portal_keepalive.sh'), 'NOT RUNNING'],
-    [async name => name === 'uarf' ? {} : services('/usr/bin/uarf-core'),
-      'MANAGED BY CAMPUSGUARD'],
+    [async () => ({state: 'running'}), 'STATUS UNAVAILABLE'],
+    [async () => ({schema_version: 2, state: 'stale'}), 'STATUS UNAVAILABLE'],
+    [async () => ({schema_version: 2, state: 'stopped'}), 'NOT RUNNING'],
+    [async () => ({schema_version: 2, state: 'managed'}), 'MANAGED BY CAMPUSGUARD'],
   ]) {
     const {status, callbacks, attached} = loadForm(list);
     const bar = status.render();
@@ -133,5 +134,81 @@ test('all view strings have template and Simplified Chinese entries', () => {
     const id = 'msgid ' + JSON.stringify(text) + '\n';
     assert.ok(template.includes(id), text);
     assert.ok(chinese.includes(id) && /^msgstr ".+"/.test(chinese.split(id)[1]), text);
+  }
+});
+
+test('reader never loads configuration or overlaps requests', async () => {
+  let finish;
+  let calls = 0;
+  const {bar, callbacks, attached, options} = loadForm(() => {
+    calls++;
+    return new Promise(resolve => { finish = resolve; });
+  }, false);
+  assert.deepEqual(options, {});
+  attached.add(bar);
+  const [poll] = callbacks;
+  const first = poll();
+  await poll();
+  assert.equal(calls, 1);
+  finish({schema_version: 2, state: 'running', nested: {token: 'CANARY'}});
+  await first;
+  assert.ok(!JSON.stringify(bar).includes('CANARY'));
+});
+
+const rpcRoot = path.join(__dirname, '../openwrt/luci-app-uarf/root/usr/share/rpcd');
+
+test('reader ACL allows only the redacted method', () => {
+  const acl = JSON.parse(fs.readFileSync(path.join(rpcRoot, 'acl.d/luci-app-uarf.json')));
+  for (const role of ['campuswrt-read', 'luci-app-uarf']) {
+    assert.deepEqual(acl[role].read, {ubus: {'luci.uarf': ['summary_v2']}});
+    assert.equal(acl[role].write, undefined);
+  }
+  const editor = acl['luci-app-uarf-config'];
+  assert.deepEqual(editor.read, {uci: ['uarf']});
+  assert.deepEqual(editor.write, {uci: ['uarf']});
+  assert.doesNotMatch(source, /callServiceList|service.*list/i);
+});
+
+test('summary_v2 returns only bounded aggregate health or an unavailable v2 record', () => {
+  // Run the packaged handler with adapters for its ucode builtins and private files.
+  const handler = fs.readFileSync(path.join(rpcRoot, 'ucode/luci.uarf'), 'utf8')
+    .replace(/^import .* from 'fs';$/m, '');
+  const files = new Map([
+    ['/proc/sys/kernel/random/boot_id', 'current\n'],
+    ['/proc/uptime', '123.0 0'],
+    ['/proc/123/stat', '0 '.repeat(21) + '456'],
+  ]);
+  const rpc = vm.runInNewContext('(function() {\n' + handler + '\n})()', {
+    access: file => files.has(file),
+    readfile: (file, limit) => files.get(file)?.slice(0, limit),
+    json: JSON.parse, int: n => Math.trunc(Number(n)), length: s => s.length,
+    type: value => Number.isInteger(value) ? 'int' : typeof value,
+    trim: s => s.trim(), split: (s, sep) => s.split(sep), index: (a, x) => a.indexOf(x),
+  });
+  const summary = () => JSON.parse(JSON.stringify(rpc['luci.uarf'].summary_v2.call()));
+  const unknown = {schema_version: 2, state: 'unknown', reason: 'unverified'};
+  assert.deepEqual(summary(), unknown);
+  const receipt = {
+    schema_version: 1, owner: 'ua2f-rs', role: 'single', boot_id: 'current',
+    pid: 123, start_ticks: 456, verified_ms: 122500, phase: 'applied', ready: true,
+    checks: {workers: true, queues: true, links: true, ecn: true}, applied_generation: 3,
+    operation_id: 'a'.repeat(32), session_limit: 4096, queues: 2, pressure: 'normal',
+    samples: ['PRIVATE'], target_ua: 'PRIVATE', token: 'PRIVATE',
+  };
+  files.set('/var/run/uarf/status.json', JSON.stringify(receipt));
+  const expected = {schema_version: 2, state: 'running', reason: 'ok', applied_generation: 3,
+    age_ms: 500, pressure: 'normal', coverage_state: 'unknown', session_limit: 4096, queues: 2};
+  assert.deepEqual(summary(), expected);
+  files.set('/tmp/campusguard/active_mode', 'dual_split');
+  const pc = '/tmp/campusguard/uarf_status_pc.json';
+  const mb = '/tmp/campusguard/uarf_status_mb.json';
+  files.set(pc, JSON.stringify({...receipt, role: 'pc'}));
+  files.set(mb, JSON.stringify({...receipt, role: 'mb', pressure: 'critical'}));
+  assert.deepEqual(summary(), {...expected, state: 'managed', pressure: 'critical',
+    session_limit: 8192, queues: 4});
+  for (const invalid of [{queues: 3}, {session_limit: 4097}, {operation_id: 'b'.repeat(32)},
+    {verified_ms: 113000}, {samples: ['x'.repeat(4097)]}]) {
+    files.set(mb, JSON.stringify({...receipt, role: 'mb', ...invalid}));
+    assert.deepEqual(summary(), unknown);
   }
 });

@@ -192,8 +192,8 @@ msgstr "逗号分隔的端口（如 80,443），留空表示所有端口。"
 msgid "CR/LF characters are not allowed"
 msgstr "不能包含回车或换行符"
 
-msgid "Use 1–16 queues and a queue range within 0–65535."
-msgstr "请设置 1 至 16 个队列，且队列编号须在 0 至 65535 之间。"
+msgid "Use 1–4 queues and a queue range within 0–65535."
+msgstr "请设置 1 至 4 个队列，且队列编号须在 0 至 65535 之间。"
 
 msgid "Invalid interface name"
 msgstr "接口名称无效"

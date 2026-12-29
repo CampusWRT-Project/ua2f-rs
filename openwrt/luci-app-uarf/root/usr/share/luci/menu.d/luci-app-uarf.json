@@ -7,8 +7,7 @@
       "path": "uarf"
     },
     "depends": {
-      "acl": [ "luci-app-uarf" ],
-      "uci": { "uarf": true }
+      "acl": [ "campuswrt-read", "luci-app-uarf", "luci-app-uarf-config" ]
     }
   }
 }

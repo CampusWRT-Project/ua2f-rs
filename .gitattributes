@@ -9,3 +9,4 @@ openwrt/uarf/files/uarf-ebpf binary
 *.po text eol=lf
 *.pot text eol=lf
 *.js text eol=lf
+openwrt/luci-app-uarf/root/usr/share/rpcd/ucode/* text eol=lf

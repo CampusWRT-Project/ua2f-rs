@@ -133,6 +133,11 @@ assert_file() {
   fi
 }
 
+# Verify membership and reject links before extracting any archive.
+inventory_args=()
+if [ "$EXPECT_EBPF" = 0 ]; then inventory_args+=(--no-ebpf); fi
+python3 "$ROOT/scripts/release_inventory.py" "$DIST_DIR" "$CLEAN_VER" --target "$TARGET" --verify "${inventory_args[@]}"
+
 # Keep extraction private and preserve recorded modes even for non-root callers.
 TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMP_WORK"' EXIT

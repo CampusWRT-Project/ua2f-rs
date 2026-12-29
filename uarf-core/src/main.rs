@@ -1,8 +1,12 @@
+mod budget;
+mod runtime;
+use runtime::{config, queue_stats, readiness, worker};
+mod session_key;
+use queue_stats::RuntimeStats;
 mod cache;
 mod checksum;
-mod config;
 #[cfg(feature = "ebpf")]
-mod ebpf_loader;
+use runtime::ebpf_loader;
 mod http_dfa;
 mod l3_desync;
 mod netlink;
@@ -11,12 +15,11 @@ mod packet;
 mod regression_tests;
 mod stats_export;
 mod tcp_stream;
-mod worker;
 
 use crate::http_dfa::FlowVerdict;
 use crate::worker::Worker;
 use config::parse_args;
-use stats_export::counters::{RateLimit, StatCounter};
+use counters::{RateLimit, StatCounter};
 #[cfg(feature = "ebpf")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +31,9 @@ use uarf_common::{sanitize_preserve_mark_mask, ConnMark, UARF_RESERVED_MARK_MASK
 
 use crate::cache::SessionTable;
 use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
-use crate::stats_export::{
-    render_stats_json, write_stats_atomic, EbpfSnapshot, NfqSnapshot, StatsMeta, UaSampleTable,
-};
+use crate::readiness::{Phase, Readiness};
+use crate::stats_export::Publisher;
+use stats_export::State;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FLUSH_STATS: AtomicBool = AtomicBool::new(false);
@@ -43,53 +46,9 @@ extern "C" fn handle_usr1(_sig: libc::c_int) {
     FLUSH_STATS.store(true, Ordering::Relaxed);
 }
 
+#[cfg(test)]
 fn counter_value(counter: &StatCounter) -> u64 {
     counter.load(Ordering::Relaxed)
-}
-
-#[derive(Default)]
-struct RuntimeStats {
-    packets_seen: StatCounter,
-    empty_payload_fastpath: StatCounter,
-    l1_non_http_hits: StatCounter,
-    marked_not_http: StatCounter,
-    marked_keepalive: StatCounter,
-    marked_close_offload: StatCounter,
-    ua_rewritten: StatCounter,
-    ct_destroyed: StatCounter,
-    l3_mutated: StatCounter,
-    ttl_rewritten: StatCounter,
-    ipid_zeroed: StatCounter,
-    tcp_ts_cleared: StatCounter,
-    tcp_win_rewritten: StatCounter,
-    quic_blocked: StatCounter,
-    desync_reordered: StatCounter,
-    desync_injected: StatCounter,
-    verdicts_sent: StatCounter,
-    startup_accepted: StatCounter,
-    receive_errors: StatCounter,
-    verdict_errors: StatCounter,
-    ct_overruns: StatCounter,
-    ct_truncated: StatCounter,
-    ct_receive_errors: StatCounter,
-}
-
-impl RuntimeStats {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn record_destroy_error(&self, err: &std::io::Error) -> bool {
-        if err.raw_os_error() == Some(libc::ENOBUFS) {
-            self.ct_overruns.fetch_add(1, Ordering::Relaxed);
-        } else if err.kind() == std::io::ErrorKind::InvalidData {
-            self.ct_truncated.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.ct_receive_errors.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -199,32 +158,28 @@ fn main() -> std::io::Result<()> {
         libc::signal(libc::SIGHUP, handle_usr1 as *const () as libc::sighandler_t);
     }
 
-    let started_at = Instant::now();
-    let cfg = parse_args();
-    let sessions = Arc::new(SessionTable::new());
+    let cfg = parse_args()?;
+    let mut proof = Readiness::new(&cfg)?;
+    proof.publish(&cfg, Phase::Preparing)?;
+    let result = run(&cfg, &mut proof);
+    if result.is_err() {
+        proof.publish(&cfg, Phase::Failed)?;
+    }
+    result
+}
+
+fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
+    cfg.plan.preflight()?;
+    let sessions = Arc::new(SessionTable::planned(&cfg.plan));
     let stats = Arc::new(RuntimeStats::new());
-    let ua_samples = cfg
-        .stats_file
-        .as_ref()
-        .filter(|_| !cfg.no_ua)
-        .map(|_| Arc::new(UaSampleTable::new()));
-
-    let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
-        Some(end) => end,
-        None => {
-            eprintln!(
-                "[uarf-core] fatal: invalid NFQUEUE range start={} count={} (exceeds 65535)",
-                cfg.queue_start, cfg.queue_count
-            );
-            std::process::exit(1);
-        }
-    };
-
+    let mut per_queue = Vec::new();
+    // ResourcePlan::validate checked this closed interval before any bind.
+    let queue_end = cfg.plan.queue_start + (cfg.plan.queues - 1);
     eprintln!(
         "[uarf-core] starting on NFQUEUE {}..={} (workers={}, ua_mode={})",
-        cfg.queue_start,
+        cfg.plan.queue_start,
         queue_end,
-        cfg.queue_count,
+        cfg.plan.queues,
         if cfg.no_ua {
             "disabled"
         } else if cfg.ua_template.is_empty() {
@@ -236,38 +191,57 @@ fn main() -> std::io::Result<()> {
 
     // Bind every NFQUEUE before loading eBPF or spawning workers. A failed bind must abort
     // cleanly without leaving an eBPF TC hook attached.
-    let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
-    for idx in 0..cfg.queue_count {
-        let qnum = cfg.queue_start + idx;
+    let mut nfq_sockets = Vec::with_capacity(cfg.plan.queues as usize);
+    for idx in 0..cfg.plan.queues {
+        let qnum = cfg.plan.queue_start + idx;
         match retry_queue_busy(
-            || NfqSocket::open(qnum, cfg.queue_maxlen, MAX_PACKET_COPY),
+            || {
+                NfqSocket::open(
+                    qnum,
+                    cfg.plan.maxlen,
+                    MAX_PACKET_COPY,
+                    cfg.plan.rcvbuf_request,
+                )
+            },
             || {
                 thread::sleep(Duration::from_millis(50));
                 !SHUTDOWN.load(Ordering::Relaxed)
             },
         ) {
             Ok(sock) => {
-                stats
+                proof.bind(qnum, sock.binding()?);
+                let local = Arc::new(RuntimeStats::new());
+                local
                     .startup_accepted
                     .fetch_add(sock.startup_accepted, Ordering::Relaxed);
-                stats
-                    .packets_seen
+                local
+                    .packets_received
                     .fetch_add(sock.startup_accepted, Ordering::Relaxed);
-                stats
+                local
                     .verdicts_sent
                     .fetch_add(sock.startup_accepted, Ordering::Relaxed);
+                per_queue.push(local);
                 nfq_sockets.push((qnum, sock));
             }
             Err(e) => {
-                eprintln!(
-                    "[uarf-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
-                    cfg.queue_maxlen
-                );
-                std::process::exit(1);
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to bind NFQUEUE {qnum}: {e}"),
+                ))
             }
         }
     }
-
+    let listener = ConntrackDestroyListener::open();
+    if let Ok(ct) = &listener {
+        proof.listener(ct.grant()?);
+    } else if listener
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+    {
+        return Err(std::io::Error::other("unqualified CT socket grant"));
+    } else {
+        stats.ct_unavailable.fetch_add(1, Ordering::Relaxed);
+    }
     // Conntrack DESTROY event listener + periodic 30s idle session sweeper.
     let ct_sessions = Arc::clone(&sessions);
     let ct_stats = Arc::clone(&stats);
@@ -278,13 +252,13 @@ fn main() -> std::io::Result<()> {
             let mut last_sweep = Instant::now();
             let mut error_log = RateLimit::default();
             let mut recovery_pending = false;
-            match ConntrackDestroyListener::open() {
+            match listener {
                 Ok(mut listener) => {
                     while !SHUTDOWN.load(Ordering::Relaxed) {
-                        if let Err(err) = listener.poll_destroyed(|cid| {
-                            if ct_sessions.remove(cid) {
+                        if let Err(err) = listener.poll_destroyed(|ct| {
+                            if ct.destroy_identity().is_some_and(|id|ct_sessions.destroy(id)) {
                                 ct_stats.ct_destroyed.fetch_add(1, Ordering::Relaxed);
-                            }
+                            }else{ct_stats.ct_unmatched.fetch_add(1,Ordering::Relaxed);}
                         }) {
                             if SHUTDOWN.load(Ordering::Relaxed) {break;}
                             let loss = ct_stats.record_destroy_error(&err);
@@ -315,23 +289,38 @@ fn main() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(e.kind(), format!("starting ct-destroy: {e}")))?;
 
     // NFQUEUE worker threads.
-    let mut workers = Vec::with_capacity(cfg.queue_count as usize);
-    for (qnum, sock) in nfq_sockets {
+    let mut workers = Vec::with_capacity(cfg.plan.queues as usize);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(nfq_sockets.len());
+    for ((qnum, sock), local) in nfq_sockets.into_iter().zip(&per_queue) {
+        let ready = sender.clone();
         let worker = Worker {
             queue_num: qnum,
             cfg: cfg.clone(),
             sessions: Arc::clone(&sessions),
-            stats: Arc::clone(&stats),
-            ua_samples: ua_samples.as_ref().map(Arc::clone),
+            stats: Arc::clone(local),
+            ua_samples: None,
         };
         let h = thread::Builder::new()
             .name(format!("nfq-{qnum}"))
             .stack_size(256 * 1024)
-            .spawn(move || worker.run(sock))
+            .spawn(move || worker.run(sock, ready))
             .map_err(|e| std::io::Error::new(e.kind(), format!("starting nfq-{qnum}: {e}")))?;
         workers.push(h);
     }
 
+    drop(sender);
+    let mut ready = Vec::new();
+    for _ in &workers {
+        ready.push(
+            receiver
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| std::io::Error::other("worker readiness timeout"))?,
+        );
+    }
+    ready.sort_unstable();
+    if ready.iter().copied().ne(cfg.plan.queue_start..=queue_end) {
+        return Err(std::io::Error::other("worker IDs mismatch"));
+    }
     // Optional Stage-2 Aya eBPF TC fast-path loader (with graceful fallback to pure NFQUEUE).
     #[cfg(feature = "ebpf")]
     let ebpf_guard = match (&cfg.ebpf_obj, &cfg.ebpf_iface) {
@@ -369,106 +358,110 @@ fn main() -> std::io::Result<()> {
         _ => None,
     };
 
-    let mut stats_log = RateLimit::default();
-    let mut export_snapshot = |path: &std::path::Path, stopping: bool| {
-        let nfq_snap = NfqSnapshot {
-            packets_seen: counter_value(&stats.packets_seen),
-            l0_empty: counter_value(&stats.empty_payload_fastpath),
-            l1_hits: counter_value(&stats.l1_non_http_hits),
-            not_http: counter_value(&stats.marked_not_http),
-            keepalive: counter_value(&stats.marked_keepalive),
-            close_offload: counter_value(&stats.marked_close_offload),
-            ua_rewritten: counter_value(&stats.ua_rewritten),
-            l3_mutated: counter_value(&stats.l3_mutated),
-            ttl_rewritten: counter_value(&stats.ttl_rewritten),
-            ipid_zeroed: counter_value(&stats.ipid_zeroed),
-            tcp_ts_cleared: counter_value(&stats.tcp_ts_cleared),
-            tcp_win_rewritten: counter_value(&stats.tcp_win_rewritten),
-            quic_blocked: counter_value(&stats.quic_blocked),
-            desync_reordered: counter_value(&stats.desync_reordered),
-            desync_injected: counter_value(&stats.desync_injected),
-            ct_destroyed: counter_value(&stats.ct_destroyed),
-            verdicts_sent: counter_value(&stats.verdicts_sent),
-            startup_accepted: counter_value(&stats.startup_accepted),
-            receive_errors: counter_value(&stats.receive_errors),
-            verdict_errors: counter_value(&stats.verdict_errors),
-            ct_overruns: counter_value(&stats.ct_overruns),
-            ct_truncated: counter_value(&stats.ct_truncated),
-            ct_receive_errors: counter_value(&stats.ct_receive_errors),
-        };
-        #[cfg(feature = "ebpf")]
-        let ebpf_snap = if let Some(ref fp) = ebpf_guard {
-            let es = fp.read_stats();
-            EbpfSnapshot {
-                attached: true,
-                iface: fp.iface().to_string(),
-                dir: fp.attach_label().to_string(),
-                packets_seen: es.packets_seen,
-                ua_rewritten: es.ua_rewritten,
-                fallback_to_nfq: es.fallback_to_nfq,
-                ttl_rewritten: es.ttl_rewritten,
-                ipid_zeroed: es.ipid_zeroed,
-                tcp_ts_cleared: es.tcp_ts_cleared,
-                tcp_win_rewritten: es.tcp_win_rewritten,
-                quic_blocked: es.quic_blocked,
-            }
+    #[cfg(not(feature = "ebpf"))]
+    let links = cfg.ebpf_iface.is_none();
+    #[cfg(feature = "ebpf")]
+    let mut links = cfg.ebpf_iface.is_none();
+    #[cfg(feature = "ebpf")]
+    if let Some(fp) = &ebpf_guard {
+        links = fp.verified();
+        proof.tc(fp);
+    }
+    let healthy = proof.queues(cfg)?;
+    let mut controller = budget::Controller::default();
+    controller.sample(
+        sessions.signal(),
+        budget::available_kib(),
+        cfg.plan.reserve_kib,
+        Some(healthy),
+        sessions.grant(),
+    );
+    if SHUTDOWN.load(Ordering::Relaxed) || workers.iter().any(thread::JoinHandle::is_finished) {
+        return Err(std::io::Error::other("worker stopped before readiness"));
+    }
+    proof.pressure(sessions.signal());
+    proof.publish(
+        cfg,
+        if links {
+            Phase::Applied
         } else {
-            EbpfSnapshot::default()
-        };
-        #[cfg(not(feature = "ebpf"))]
-        let ebpf_snap = EbpfSnapshot::default();
-
-        let meta = StatsMeta {
-            stopping,
-            uptime_s: started_at.elapsed().as_secs(),
-            pid: std::process::id(),
-            queue_start: cfg.queue_start,
-            queues: cfg.queue_count,
-            ua_mode: if cfg.no_ua {
-                "disabled"
-            } else if cfg.ua_template.is_empty() {
-                "repeat-F"
-            } else {
-                "custom"
-            },
-            active_sessions: sessions.len(),
-        };
-        let samples = ua_samples
-            .as_ref()
-            .map(|t| t.snapshot())
-            .unwrap_or_default();
-        let json = render_stats_json(
-            stats_export::unix_now_secs(),
-            &meta,
-            &nfq_snap,
-            &ebpf_snap,
-            &samples,
+            Phase::Degraded
+        },
+    )?;
+    let mut stats_log = RateLimit::default();
+    let mut publisher = Publisher {
+        config: cfg,
+        sessions: &sessions,
+        ct: &stats,
+        queues: &per_queue,
+        seq: 0,
+        errors: 0,
+    };
+    let mut export = |proof: &Readiness, state: State| {
+        if cfg.stats_file.is_none() {
+            return;
+        }
+        #[cfg(feature = "ebpf")]
+        let tc = stats_export::tc_snapshot(
+            ebpf_guard.as_ref().and_then(|fp| fp.read_stats()),
+            ebpf_guard.as_ref().map(|fp| fp.iface()),
+            &cfg.ebpf_dir,
         );
-        if let Err(err) = write_stats_atomic(path, &json) {
-            if !stopping && !stats_log.allow() {
-                return;
+        #[cfg(not(feature = "ebpf"))]
+        let tc = stats_export::tc_snapshot(None, None, "");
+        if let Err(err) = publisher.publish(proof, tc, state) {
+            if matches!(state, State::Stopping) || stats_log.allow() {
+                eprintln!("[uarf-core] stats publication failed: {err}");
             }
-            eprintln!(
-                "[uarf-core] cannot publish stats to {}: {err}",
-                path.display()
-            );
         }
     };
-
-    if let Some(ref stats_path_str) = cfg.stats_file {
-        let stats_path = std::path::Path::new(stats_path_str);
-        export_snapshot(stats_path, SHUTDOWN.load(Ordering::Relaxed));
-        let interval = Duration::from_secs(cfg.stats_interval);
-        let mut last_flush = Instant::now();
-        while !SHUTDOWN.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(200));
-            if FLUSH_STATS.swap(false, Ordering::Relaxed) || last_flush.elapsed() >= interval {
-                export_snapshot(stats_path, SHUTDOWN.load(Ordering::Relaxed));
-                last_flush = Instant::now();
+    export(proof, State::Running);
+    let mut last_flush = Instant::now();
+    let mut last_sample = last_flush;
+    let mut last_proof = last_flush;
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+        if last_sample.elapsed() >= Duration::from_secs(1) {
+            last_sample = Instant::now();
+            if workers.iter().any(thread::JoinHandle::is_finished) || ct_handle.is_finished() {
+                return Err(std::io::Error::other("listener exited"));
+            }
+            let healthy = proof.queues(cfg)?;
+            controller.sample(
+                sessions.signal(),
+                budget::available_kib(),
+                cfg.plan.reserve_kib,
+                Some(healthy),
+                sessions.grant(),
+            );
+            if !sessions.signal().open() {
+                sessions.sweep_expired(Instant::now());
+            }
+            if last_proof.elapsed() >= Duration::from_secs(4) {
+                #[cfg(feature = "ebpf")]
+                if ebpf_guard.as_ref().is_some_and(|fp| !fp.verified()) {
+                    return Err(std::io::Error::other("TC link replaced"));
+                }
+                proof.pressure(sessions.signal());
+                proof.publish(
+                    cfg,
+                    if links {
+                        Phase::Applied
+                    } else {
+                        Phase::Degraded
+                    },
+                )?;
+                last_proof = Instant::now();
             }
         }
+        if FLUSH_STATS.swap(false, Ordering::Relaxed)
+            || last_flush.elapsed() >= Duration::from_secs(cfg.stats_interval)
+        {
+            export(proof, State::Running);
+            last_flush = Instant::now();
+        }
     }
-
+    proof.publish(cfg, Phase::Stopping)?;
     for h in workers {
         h.join()
             .map_err(|_| std::io::Error::other("NFQUEUE worker panicked"))?;
@@ -476,54 +469,7 @@ fn main() -> std::io::Result<()> {
     ct_handle
         .join()
         .map_err(|_| std::io::Error::other("conntrack listener panicked"))?;
-
-    if let Some(ref stats_path_str) = cfg.stats_file {
-        export_snapshot(std::path::Path::new(stats_path_str), true);
-    }
-
-    #[cfg(feature = "ebpf")]
-    if let Some(ref fp) = ebpf_guard {
-        let es = fp.read_stats();
-        eprintln!(
-            "[uarf-core] eBPF TC stats ({} {}): seen={}, ua_rewritten={}, fallback_to_nfq={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}",
-            fp.iface(),
-            fp.attach_label(),
-            es.packets_seen,
-            es.ua_rewritten,
-            es.fallback_to_nfq,
-            es.ttl_rewritten,
-            es.ipid_zeroed,
-            es.tcp_ts_cleared,
-            es.tcp_win_rewritten,
-            es.quic_blocked,
-        );
-    }
-
-    eprintln!(
-        "[uarf-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, l3_mutated={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}, desync_reordered={}, desync_injected={}, ct_destroyed={}, active_sessions={}, verdicts_sent={}, receive_errors={}, verdict_errors={}, ct_overruns={}, ct_truncated={}",
-        stats.packets_seen.load(Ordering::Relaxed),
-        stats.empty_payload_fastpath.load(Ordering::Relaxed),
-        stats.l1_non_http_hits.load(Ordering::Relaxed),
-        stats.marked_not_http.load(Ordering::Relaxed),
-        stats.marked_keepalive.load(Ordering::Relaxed),
-        stats.marked_close_offload.load(Ordering::Relaxed),
-        stats.ua_rewritten.load(Ordering::Relaxed),
-        stats.l3_mutated.load(Ordering::Relaxed),
-        stats.ttl_rewritten.load(Ordering::Relaxed),
-        stats.ipid_zeroed.load(Ordering::Relaxed),
-        stats.tcp_ts_cleared.load(Ordering::Relaxed),
-        stats.tcp_win_rewritten.load(Ordering::Relaxed),
-        stats.quic_blocked.load(Ordering::Relaxed),
-        stats.desync_reordered.load(Ordering::Relaxed),
-        stats.desync_injected.load(Ordering::Relaxed),
-        stats.ct_destroyed.load(Ordering::Relaxed),
-        sessions.len(),
-        counter_value(&stats.verdicts_sent),
-        counter_value(&stats.receive_errors),
-        counter_value(&stats.verdict_errors),
-        counter_value(&stats.ct_overruns),
-        counter_value(&stats.ct_truncated),
-    );
+    export(proof, State::Stopping);
     Ok(())
 }
 
@@ -650,5 +596,77 @@ mod counter_tests {
         assert_eq!(counter_value(&stats.ct_overruns), 1);
         assert_eq!(counter_value(&stats.ct_truncated), 1);
         assert_eq!(counter_value(&stats.ct_receive_errors), 1);
+    }
+}
+
+pub(crate) mod counters {
+    //! Maintain 64-bit telemetry even on routers without native 64-bit atomics.
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_has_atomic = "64")]
+    pub(crate) type StatCounter = std::sync::atomic::AtomicU64;
+
+    #[cfg(any(test, not(target_has_atomic = "64")))]
+    #[derive(Default)]
+    pub(crate) struct LockedCounter(std::sync::Mutex<u64>);
+
+    #[cfg(not(target_has_atomic = "64"))]
+    pub(crate) type StatCounter = LockedCounter;
+
+    #[cfg(any(test, not(target_has_atomic = "64")))]
+    impl LockedCounter {
+        pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
+            *self.0.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        pub(crate) fn fetch_add(&self, delta: u64, _: std::sync::atomic::Ordering) -> u64 {
+            let mut value = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = *value;
+            *value = previous.wrapping_add(delta);
+            previous
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct RateLimit(Option<Instant>);
+
+    impl RateLimit {
+        pub(crate) fn allow(&mut self) -> bool {
+            if self
+                .0
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(10))
+            {
+                return false;
+            }
+            self.0 = Some(Instant::now());
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        #[test]
+        fn counters_cross_the_32_bit_boundary() {
+            let native = StatCounter::default();
+            let fallback = LockedCounter::default();
+            for delta in [u64::from(u32::MAX), 2] {
+                native.fetch_add(delta, Relaxed);
+                fallback.fetch_add(delta, Relaxed);
+            }
+            assert_eq!(native.load(Relaxed), 4_294_967_297);
+            assert_eq!(fallback.load(Relaxed), 4_294_967_297);
+        }
+
+        #[test]
+        fn repeated_logs_are_suppressed_until_cooldown() {
+            let mut limiter = RateLimit::default();
+            assert!(limiter.allow());
+            assert!(!limiter.allow());
+            limiter.0 = limiter.0.map(|last| last - Duration::from_secs(11));
+            assert!(limiter.allow());
+        }
     }
 }

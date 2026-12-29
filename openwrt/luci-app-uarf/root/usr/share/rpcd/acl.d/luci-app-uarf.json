@@ -1,14 +1,15 @@
 {
+  "campuswrt-read": {
+    "description": "Read anonymous UARF health",
+    "read": { "ubus": { "luci.uarf": [ "summary_v2" ] } }
+  },
   "luci-app-uarf": {
-    "description": "Grant UCI and service access for luci-app-uarf",
-    "read": {
-      "ubus": {
-        "service": [ "list" ]
-      },
-      "uci": [ "uarf" ]
-    },
-    "write": {
-      "uci": [ "uarf" ]
-    }
+    "description": "Read UARF status",
+    "read": { "ubus": { "luci.uarf": [ "summary_v2" ] } }
+  },
+  "luci-app-uarf-config": {
+    "description": "Privileged editor for standalone UARF configuration (UCI read and write)",
+    "read": { "uci": [ "uarf" ] },
+    "write": { "uci": [ "uarf" ] }
   }
 }

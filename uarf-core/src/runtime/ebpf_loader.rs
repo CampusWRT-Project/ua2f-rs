@@ -11,6 +11,8 @@ pub struct EbpfFastPath {
     bpf: Ebpf,
     iface: String,
     attach_type: TcAttachType,
+    pub ifindex: u32,
+    pub program_id: u32,
 }
 
 impl EbpfFastPath {
@@ -21,6 +23,12 @@ impl EbpfFastPath {
         ua_template: &[u8],
         mut pkt_cfg: PacketConfig,
     ) -> Result<Self, String> {
+        let read_index = || {
+            fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        };
+        let ifindex = read_index().ok_or("missing TC interface")?;
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
         let mut loader = EbpfLoader::new();
@@ -63,7 +71,8 @@ impl EbpfFastPath {
             .map_err(|e| format!("UA_TEMPLATE map set failed: {e}"))?;
 
         pkt_cfg.is_ingress = if direction == "egress" { 0 } else { 1 };
-        if let Some(m) = bpf.map_mut("PKT_CONFIG") {
+        {
+            let m = bpf.map_mut("PKT_CONFIG").ok_or("PKT_CONFIG missing")?;
             let per_cpu_cfg = aya::maps::PerCpuValues::try_from(vec![pkt_cfg; ncpus])
                 .map_err(|e| format!("PKT_CONFIG PerCpuValues init failed: {e}"))?;
             let mut cfg_map: PerCpuArray<_, PacketConfig> = m
@@ -72,6 +81,14 @@ impl EbpfFastPath {
             cfg_map
                 .set(0, per_cpu_cfg, 0)
                 .map_err(|e| format!("PKT_CONFIG map set failed: {e}"))?;
+            let granted = cfg_map.get(&0, 0).map_err(|e| e.to_string())?;
+            if granted.len() != ncpus
+                || granted
+                    .iter()
+                    .any(|v| v.clear_ecn != pkt_cfg.clear_ecn || v.is_ingress != pkt_cfg.is_ingress)
+            {
+                return Err("PKT_CONFIG readback mismatch".into());
+            }
         }
 
         // TCX can still attach without clsact. Preserve the diagnostic for older kernels.
@@ -96,25 +113,59 @@ impl EbpfFastPath {
         prog.attach(iface, attach_type)
             .map_err(|e| format!("failed to attach TC {direction} on {iface}: {e}"))?;
 
-        Ok(Self {
+        let program_id = prog.info().map_err(|e| e.to_string())?.id();
+        let attached = Self {
+            ifindex,
+            program_id,
             bpf,
             iface: iface.to_string(),
             attach_type,
-        })
+        };
+        if !attached.verified() {
+            return Err("TC program readback mismatch".into());
+        }
+        Ok(attached)
     }
 
-    pub fn read_stats(&self) -> Stats {
-        let mut total = Stats::default();
-        if let Some(map) = self.bpf.map("STATS") {
-            if let Ok(arr) = PerCpuArray::<_, Stats>::try_from(map) {
-                if let Ok(vals) = arr.get(&0, 0) {
-                    for s in vals.iter() {
-                        total.accumulate(s);
-                    }
-                }
+    pub fn verified(&self) -> bool {
+        let index = fs::read_to_string(format!("/sys/class/net/{}/ifindex", self.iface))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if index != Some(self.ifindex) {
+            return false;
+        }
+        if let Ok((_, programs)) = SchedClassifier::query_tcx(&self.iface, self.attach_type) {
+            if programs.iter().any(|p| p.id() == self.program_id) {
+                return true;
             }
         }
-        total
+        // Older kernels have classic classifiers only. Check the numeric
+        // program ID on the intended hook, never just the display name.
+        std::process::Command::new("tc")
+            .args(["filter", "show", "dev", &self.iface, self.attach_label()])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).lines().any(|line| {
+                        let mut words = line.split_whitespace();
+                        words.any(|s| s == "id")
+                            && words.next().and_then(|v| v.parse::<u32>().ok())
+                                == Some(self.program_id)
+                    })
+            })
+    }
+
+    pub fn read_stats(&self) -> Option<Stats> {
+        let map = self.bpf.map("STATS")?;
+        let vals = PerCpuArray::<_, Stats>::try_from(map)
+            .ok()?
+            .get(&0, 0)
+            .ok()?;
+        let mut total = Stats::default();
+        for s in vals.iter() {
+            total.accumulate(s);
+        }
+        Some(total)
     }
 
     pub fn iface(&self) -> &str {

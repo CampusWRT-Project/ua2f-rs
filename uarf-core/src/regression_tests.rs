@@ -1546,7 +1546,7 @@ fn desync_inject_ttl_builder_matches_cli_clamp_range() {
 #[test]
 fn nfq_socket_open_propagates_kernel_bind_failure() {
     // Queue 65535 is outside the daemon's default 10010..=10013 range.
-    let first = NfqSocket::open(65535, 4096, 16000);
+    let first = NfqSocket::open(65535, 4096, 16000, 262144);
     match first {
         Err(err) => {
             // Unprivileged test runs fail at netlink socket/bind time; the
@@ -1560,7 +1560,7 @@ fn nfq_socket_open_propagates_kernel_bind_failure() {
         Ok(sock) => {
             // Privileged environment: a second listener on the same queue must
             // fail, proving pre-bind failures are propagated per queue.
-            let second = NfqSocket::open(65535, 4096, 16000);
+            let second = NfqSocket::open(65535, 4096, 16000, 262144);
             assert!(
                 second.is_err(),
                 "binding the same NFQUEUE twice must fail rather than share it"
@@ -1611,7 +1611,7 @@ fn raw_injector_not_connected_contract_when_a_family_is_unavailable() {
 fn no_ua_preserves_http_without_sampling_or_tracking_and_keeps_header_work() {
     use crate::{
         cache::SessionTable, config::parse_options, counter_value, netlink::NfqPacketView,
-        stats_export::UaSampleTable, worker::Worker, RuntimeStats,
+        runtime::sample::UaSampleTable, worker::Worker, RuntimeStats,
     };
     use std::sync::Arc;
 
@@ -1621,7 +1621,7 @@ fn no_ua_preserves_http_without_sampling_or_tracking_and_keeps_header_work() {
         if no_ua {
             args.extend(["--no-ua".into(), "--ua".into(), "Template".into()]);
         }
-        let cfg = parse_options(&args);
+        let cfg = parse_options(&args).unwrap();
         assert_eq!(cfg.no_ua, no_ua);
         let sessions = Arc::new(SessionTable::new());
         let stats = Arc::new(RuntimeStats::new());
@@ -1637,8 +1637,21 @@ fn no_ua_preserves_http_without_sampling_or_tracking_and_keeps_header_work() {
         let mut packet = tcp_ack_v4(payload, 0x4000);
         let view = NfqPacketView {
             packet_id: 1,
-            ct_id: Some(7),
-            ct_mark: 0,
+            ct: crate::session_key::Conntrack {
+                id: Some(7),
+                mark: Some(0),
+                original: Some(crate::session_key::Tuple::from_packet(
+                    &crate::packet::parse_tcp_from_ip(
+                        &packet,
+                        crate::packet::parse_ip_packet(&packet).unwrap(),
+                    )
+                    .unwrap(),
+                    &packet,
+                )),
+                ..Default::default()
+            },
+            reply: false,
+            malformed: false,
             skb_mark: 0,
             payload_range: Some((0, packet.len())),
             original_len: None,
@@ -1662,7 +1675,7 @@ fn no_ua_preserves_syn_normalization_without_opening_http_sessions() {
         RuntimeStats,
     };
     use std::sync::Arc;
-    let cfg = parse_options(&["--no-ua".into(), "--tcp-win".into(), "8192".into()]);
+    let cfg = parse_options(&["--no-ua".into(), "--tcp-win".into(), "8192".into()]).unwrap();
     let sessions = Arc::new(SessionTable::new());
     let mut handle = Worker {
         queue_num: 0,
@@ -1678,8 +1691,12 @@ fn no_ua_preserves_syn_normalization_without_opening_http_sessions() {
     set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
     let view = NfqPacketView {
         packet_id: 1,
-        ct_id: None,
-        ct_mark: 44,
+        ct: crate::session_key::Conntrack {
+            mark: Some(44),
+            ..Default::default()
+        },
+        reply: false,
+        malformed: false,
         skb_mark: 0,
         payload_range: Some((0, pkt.len())),
         original_len: None,
@@ -1687,5 +1704,64 @@ fn no_ua_preserves_syn_normalization_without_opening_http_sessions() {
     assert_eq!(handle(&mut pkt, view), (false, None, Some(pkt.len())));
     assert_eq!(&pkt[34..36], &8192u16.to_be_bytes());
     assert_eq!(&pkt[40..], payload);
+    assert_eq!(sessions.len(), 0);
+}
+
+#[test]
+fn pressure_refuses_syn_and_fast_open_once_without_marking_and_keeps_replay() {
+    use crate::{
+        cache::SessionTable, config::parse_options, netlink::NfqPacketView, worker::Worker,
+        RuntimeStats,
+    };
+    use std::sync::Arc;
+    let sessions = Arc::new(SessionTable::new());
+    let stats = Arc::new(RuntimeStats::new());
+    let mut handle = Worker {
+        cfg: parse_options(&["--no-bypass-intranet".into()]).unwrap(),
+        queue_num: 0,
+        sessions: Arc::clone(&sessions),
+        stats: Arc::clone(&stats),
+        ua_samples: None,
+    }
+    .packet_handler();
+    let mut send = |port, flags, payload: &[u8]| {
+        let tcp = tcp_segment(port, 80, 1000, 0, flags, 64240, &[], payload);
+        let mut pkt = ipv4_packet(SRC_V4, DST_V4, 6, 0x4000, 0x1234, &tcp);
+        set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
+        let info = parse_tcp_from_ip(&pkt, parse_ip_packet(&pkt).unwrap()).unwrap();
+        let ct = crate::session_key::Conntrack {
+            id: Some(u32::from(port)),
+            original: Some(crate::session_key::Tuple::from_packet(&info, &pkt)),
+            mark: Some(0x05000000),
+            ..Default::default()
+        };
+        let view = NfqPacketView {
+            packet_id: 1,
+            ct,
+            reply: false,
+            malformed: false,
+            skb_mark: 0x08000000,
+            payload_range: Some((0, pkt.len())),
+            original_len: None,
+        };
+        let verdict = handle(&mut pkt, view);
+        (verdict, pkt)
+    };
+    let request = b"GET / HTTP/1.1\r\nUser-Agent: synthetic\r\n\r\n";
+    let (first, bytes) = send(2100, 2, request);
+    assert_eq!(first.1, Some(0x0900002c));
+    assert_eq!(stats.snapshot()["admitted"], 1);
+    sessions.signal().exhausted();
+    for (port, data) in [(2101, &b""[..]), (2102, &request[..])] {
+        assert_eq!(send(port, 2, data).0, (true, None, None));
+    }
+    assert_eq!(stats.snapshot()["admission_refused"], 2);
+    assert_eq!(send(2100, 2, request).1, bytes);
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot["complete_replay"], 1);
+    assert_eq!(snapshot["fresh_feeds"], 1);
+    assert_eq!(snapshot["existing"], 1);
+    assert_eq!(sessions.len(), 1);
+    assert!(!send(2100, 4, b"").0 .0);
     assert_eq!(sessions.len(), 0);
 }
