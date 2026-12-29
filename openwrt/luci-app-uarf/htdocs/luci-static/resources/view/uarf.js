@@ -52,7 +52,15 @@ return view.extend({
 		s.render = function() {
 			if (self._pollFn)
 				poll.remove(self._pollFn);
+			var barEl = E('div', { class: 'cbi-section', id: 'status_bar' }, [
+				E('p', { id: 'uarf_status' }, _('Collecting data…'))
+			]);
 			self._pollFn = function() {
+				if (!document.body.contains(barEl)) {
+					poll.remove(self._pollFn);
+					self._pollFn = null;
+					return Promise.resolve();
+				}
 				return L.resolveDefault(getServiceStatus(), false).then(function(running) {
 					const el = document.getElementById('uarf_status');
 					if (el)
@@ -61,9 +69,7 @@ return view.extend({
 			};
 			poll.add(self._pollFn);
 
-			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
-				E('p', { id: 'uarf_status' }, _('Collecting data…'))
-			]);
+			return barEl;
 		};
 
 		s = m.section(form.NamedSection, 'main', 'uarf');

@@ -65,7 +65,23 @@ pub fn looks_like_http_start(data: &[u8]) -> bool {
     }
     for &m in HTTP_METHODS {
         let cmp_len = trimmed.len().min(m.len());
-        if &trimmed[..cmp_len] == &m[..cmp_len] {
+        let mut matched = true;
+        let mut idx = 0usize;
+        while idx < cmp_len {
+            let b = trimmed[idx];
+            let exp = m[idx];
+            if idx + 1 == m.len() {
+                if b != b' ' && b != b'\t' {
+                    matched = false;
+                    break;
+                }
+            } else if b != exp {
+                matched = false;
+                break;
+            }
+            idx += 1;
+        }
+        if matched {
             return true;
         }
     }
@@ -1108,6 +1124,7 @@ mod tests {
         let mut dfa1 = HttpStreamDfa::new();
         let mut spans = SmallVec::new();
         let mut req1 = b"GET\t/ HTTP/1.1\r\nHost: a.com\r\nUser-Agent : Leak1/1.0\r\n\r\n".to_vec();
+        assert!(looks_like_http_start(&req1));
         assert_eq!(dfa1.feed(&req1, &mut spans), FlowVerdict::HttpKeepAlive);
         assert_eq!(spans.len(), 1);
         apply_spans(&mut req1, &spans, b"");
