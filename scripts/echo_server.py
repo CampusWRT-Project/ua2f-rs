@@ -15,25 +15,53 @@ CHUNK = b"A" * (64 * 1024)
 
 
 class ReusableTCPServer(socketserver.ThreadingTCPServer):
+    """Reuses the test port across namespace restarts."""
+
     allow_reuse_address = True
     daemon_threads = True
 
 
 class EchoHandler(http.server.BaseHTTPRequestHandler):
+    """Echoes the observed header or serves the streaming test fixture."""
+
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):
-        pass
+    def log_message(self, fmt: str, *args: object) -> None:
+        """Suppresses per-request logs in the lab."""
 
-    def _handle_req(self):
+    def _handle_req(self) -> None:
         ua = self.headers.get("User-Agent", "")
         conn_hdr = self.headers.get("Connection", "").lower()
         close_after = "close" in conn_hdr or self.request_version == "HTTP/1.0"
 
+        # Consume the request before either response path reuses the connection.
+        lengths = self.headers.get_all("Content-Length", [])
+        length = lengths[0] if lengths else "0"
+        if (
+            len(lengths) > 1
+            or not length.isascii()
+            or not length.isdigit()
+            or len(length) > 19
+            or "Transfer-Encoding" in self.headers
+        ):
+            self.send_error(400, "Unsupported body framing")
+            return
+        remaining = int(length)
+        while remaining:
+            chunk = self.rfile.read(min(remaining, len(CHUNK)))
+            if not chunk:
+                self.close_connection = True
+                return
+            remaining -= len(chunk)
+
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/100m.bin":
             qs = urllib.parse.parse_qs(parsed.query)
-            mb = int(qs.get("mb", ["20"])[0])
+            value = qs.get("mb", ["20"])[0]
+            if not value.isascii() or not value.isdigit() or len(value) > 9:
+                self.send_error(400, "Invalid transfer size")
+                return
+            mb = int(value)
             total = mb * 1024 * 1024
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -50,11 +78,6 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = close_after
             return
 
-        # Drain any request body if present
-        cl = int(self.headers.get("Content-Length", "0") or "0")
-        if cl > 0:
-            self.rfile.read(cl)
-
         body = f"UA={ua}\n".encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -65,14 +88,17 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = close_after
 
-    def do_GET(self):
+    def do_GET(self) -> None:
+        """Serves a GET fixture."""
         self._handle_req()
 
-    def do_POST(self):
+    def do_POST(self) -> None:
+        """Serves a POST fixture after draining its body."""
         self._handle_req()
 
 
-def main():
+def main() -> None:
+    """Runs the test peer on the selected port."""
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
     with ReusableTCPServer(("0.0.0.0", port), EchoHandler) as httpd:
         print(f"[echo_server] listening on 0.0.0.0:{port}", flush=True)

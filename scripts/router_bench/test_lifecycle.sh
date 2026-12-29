@@ -2,6 +2,16 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lifecycle.sh"
+for iface in . .. 'bad name' 'abcdefghijklmnop'; do
+  if bash "$SCRIPT_DIR/run_router_bench.sh" --dry-run --lan-iface "$iface" >/dev/null 2>&1; then
+    echo "FAIL: invalid LAN interface accepted" >&2
+    exit 1
+  fi
+done
+if bash "$SCRIPT_DIR/run_router_bench.sh" --dry-run --router-ip 192.0.2.256 >/dev/null 2>&1; then
+  echo "FAIL: invalid router IPv4 address accepted" >&2
+  exit 1
+fi
 TEST_DIR="$(mktemp -d /tmp/uarf-lifecycle-test.XXXXXX)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 UCI_BACKUP_READY=0

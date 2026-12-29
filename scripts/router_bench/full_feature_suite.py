@@ -15,7 +15,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from verify_router import read_queue_config, wait_core_ready
+from verify_router import read_queue_config, validate_job_dir, wait_core_ready
 
 
 class SuiteError(AssertionError):
@@ -183,8 +183,9 @@ done
 if nft list table inet uarf_suite >/dev/null 2>&1; then echo "pre-existing table uarf_suite" >&2; exit 1; fi
 if [ -n "$(uci changes uarf)" ]; then echo "uncommitted uci changes uarf" >&2; exit 1; fi"""
         )
-        self.job = self.remote("mktemp -d /tmp/uarf-suite.XXXXXX")
-        assert self.job.startswith("/tmp/uarf-suite."), self.job
+        self.job = validate_job_dir(
+            self.remote("mktemp -d /tmp/uarf-suite.XXXXXX"), "uarf-suite"
+        )
         self.remote(f"cp -a /etc/config/uarf {self.job}/uarf.orig")
         subprocess.run(
             ["scp", "-q", "-o", "BatchMode=yes", str(self.inspector_bin), f"{self.router}:{self.job}/wire_inspector"],

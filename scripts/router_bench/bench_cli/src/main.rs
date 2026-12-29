@@ -1,6 +1,8 @@
 use std::env;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+mod http;
+use http::{http_get_body, ConnReader};
+use std::io::{self, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -85,222 +87,6 @@ struct WorkerResult {
     latencies_us: Vec<u64>,
 }
 
-struct ConnReader {
-    stream: TcpStream,
-    buf: Vec<u8>,
-    filled: usize,
-}
-
-impl ConnReader {
-    fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        Ok(Self {
-            stream,
-            buf: vec![0u8; 65536],
-            filled: 0,
-        })
-    }
-
-    fn read_http_response(&mut self) -> io::Result<(u16, u64, bool)> {
-        let mut total_recv: u64 = 0;
-
-        // Read until end of response headers (\r\n\r\n)
-        let hdr_end = loop {
-            if let Some(end) = find_header_end(&self.buf[..self.filled]) {
-                break end;
-            }
-            if self.filled >= self.buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "response header too large",
-                ));
-            }
-            match self.stream.read(&mut self.buf[self.filled..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "eof before headers",
-                    ))
-                }
-                Ok(n) => self.filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        };
-
-        total_recv += hdr_end as u64;
-
-        let (status, content_length, server_close) = parse_response_headers(&self.buf[..hdr_end])?;
-
-        if let Some(cl) = content_length {
-            let already_have = self.filled - hdr_end;
-            if already_have >= cl {
-                total_recv += cl as u64;
-                let consumed = hdr_end + cl;
-                if consumed < self.filled {
-                    self.buf.copy_within(consumed..self.filled, 0);
-                    self.filled -= consumed;
-                } else {
-                    self.filled = 0;
-                }
-            } else {
-                total_recv += already_have as u64;
-                let mut remain = cl - already_have;
-                self.filled = 0;
-                while remain > 0 {
-                    let to_read = remain.min(self.buf.len());
-                    match self.stream.read(&mut self.buf[..to_read]) {
-                        Ok(0) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "eof in body",
-                            ))
-                        }
-                        Ok(n) => {
-                            remain -= n;
-                            total_recv += n as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        } else {
-            // No Content-Length: read until EOF
-            total_recv += (self.filled - hdr_end) as u64;
-            self.filled = 0;
-            loop {
-                match self.stream.read(&mut self.buf) {
-                    Ok(0) => break,
-                    Ok(n) => total_recv += n as u64,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            return Ok((status, total_recv, true));
-        }
-
-        Ok((status, total_recv, server_close))
-    }
-}
-
-#[inline]
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 4 {
-        return None;
-    }
-    let mut i = 0;
-    let limit = buf.len() - 3;
-    while i < limit {
-        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
-            return Some(i + 4);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline]
-fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
-}
-
-#[inline]
-fn trim_ascii(mut s: &[u8]) -> &[u8] {
-    while let Some(&first) = s.first() {
-        if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = s.last() {
-        if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn parse_response_headers(hdr: &[u8]) -> io::Result<(u16, Option<usize>, bool)> {
-    let first_crlf = hdr
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed status line"))?;
-    let status_line = &hdr[..first_crlf];
-    let sp1 = status_line
-        .iter()
-        .position(|&b| b == b' ')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing status space"))?;
-    let rest = &status_line[sp1 + 1..];
-    let sp2 = rest
-        .iter()
-        .position(|&b| b == b' ')
-        .unwrap_or(rest.len());
-    let status_str = std::str::from_utf8(&rest[..sp2])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 status"))?;
-    let status: u16 = status_str
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid status code"))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut server_close = status_line.starts_with(b"HTTP/1.0");
-
-    let mut pos = first_crlf + 2;
-    while pos < hdr.len() {
-        let line_end = match hdr[pos..].windows(2).position(|w| w == b"\r\n") {
-            Some(off) => pos + off,
-            None => break,
-        };
-        if line_end == pos {
-            break;
-        }
-        let line = &hdr[pos..line_end];
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            let name = trim_ascii(&line[..colon]);
-            let val = trim_ascii(&line[colon + 1..]);
-            if eq_ignore_ascii_case(name, b"content-length") {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    if let Ok(n) = s.parse::<usize>() {
-                        content_length = Some(n);
-                    }
-                }
-            } else if eq_ignore_ascii_case(name, b"connection") {
-                if eq_ignore_ascii_case(val, b"close") {
-                    server_close = true;
-                } else if eq_ignore_ascii_case(val, b"keep-alive") {
-                    server_close = false;
-                }
-            }
-        }
-        pos = line_end + 2;
-    }
-
-    Ok((status, content_length, server_close))
-}
-
-fn http_get_body(addr: SocketAddr, host_hdr: &str, path: &str, timeout: Duration) -> io::Result<String> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: bench-ctrl\r\nConnection: close\r\n\r\n",
-        path, host_hdr
-    );
-    stream.write_all(req.as_bytes())?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp)?;
-    let hdr_end = find_header_end(&resp)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid control response"))?;
-    Ok(String::from_utf8_lossy(&resp[hdr_end..]).to_string())
-}
-
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{}\":", key);
     let idx = json.find(&pat)? + pat.len();
@@ -367,15 +153,15 @@ fn do_one_request(
 ) -> io::Result<(u64, u64)> {
     match mode {
         Mode::KeepAlive => {
-            if conn_slot.is_none() {
-                *conn_slot = Some(ConnReader::connect(addr, timeout)?);
-            }
             let req = format!(
                 "GET {}/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n",
                 path_base, req_id, host_hdr, ua_prefix, req_id
             );
             let sent = req.len() as u64;
-            let conn = conn_slot.as_mut().unwrap();
+            let conn = match conn_slot {
+                Some(conn) => conn,
+                None => conn_slot.insert(ConnReader::connect(addr, timeout)?),
+            };
             if let Err(e) = conn.stream.write_all(req.as_bytes()) {
                 *conn_slot = None;
                 return Err(e);
@@ -400,9 +186,6 @@ fn do_one_request(
             }
         }
         Mode::Split => {
-            if conn_slot.is_none() {
-                *conn_slot = Some(ConnReader::connect(addr, timeout)?);
-            }
             let part1 = format!(
                 "GET {}/{} HTTP/1.1\r\nHost: {}\r\nUser-A",
                 path_base, req_id, host_hdr
@@ -412,7 +195,10 @@ fn do_one_request(
                 ua_prefix, req_id
             );
             let sent = (part1.len() + part2.len()) as u64;
-            let conn = conn_slot.as_mut().unwrap();
+            let conn = match conn_slot {
+                Some(conn) => conn,
+                None => conn_slot.insert(ConnReader::connect(addr, timeout)?),
+            };
             if let Err(e) = conn.stream.write_all(part1.as_bytes()) {
                 *conn_slot = None;
                 return Err(e);
@@ -507,7 +293,10 @@ fn parse_args() -> Config {
         match args[i].as_str() {
             "--host" => {
                 i += 1;
-                host = args.get(i).cloned().unwrap_or_else(|| std::process::exit(2));
+                host = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| std::process::exit(2));
             }
             "--port" => {
                 i += 1;
@@ -588,7 +377,9 @@ fn parse_args() -> Config {
     if path_str.ends_with('/') && path_str.len() > 1 {
         path_str.pop();
     }
-    let conc = concurrency.unwrap_or_else(|| mode.default_concurrency()).max(1);
+    let conc = concurrency
+        .unwrap_or_else(|| mode.default_concurrency())
+        .max(1);
     let ua_pref = ua_prefix.unwrap_or_else(|| mode.default_ua_prefix().to_string());
 
     Config {
@@ -607,7 +398,7 @@ fn parse_args() -> Config {
     }
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let cfg = Arc::new(parse_args());
     let addr_spec = format!("{}:{}", cfg.host, cfg.port);
     let addr = addr_spec
@@ -646,7 +437,7 @@ fn main() {
                 if id >= cfg.warmup {
                     break;
                 }
-                let _ = do_one_request(
+                if let Err(err) = do_one_request(
                     cfg.mode,
                     addr,
                     &host_hdr,
@@ -656,7 +447,9 @@ fn main() {
                     cfg.timeout,
                     id,
                     &mut conn_slot,
-                );
+                ) {
+                    eprintln!("warmup request failed: {err}");
+                }
             }
 
             b1.wait();
@@ -736,7 +529,9 @@ fn main() {
     let mut all_lats: Vec<u64> = Vec::with_capacity(cfg.requests);
 
     for h in handles {
-        let wr = h.join().unwrap();
+        let wr = h
+            .join()
+            .map_err(|_| io::Error::other("benchmark worker panicked"))?;
         total_ok += wr.ok;
         total_errors += wr.errors;
         total_sent += wr.bytes_sent;
@@ -745,22 +540,23 @@ fn main() {
     }
 
     all_lats.sort_unstable();
-    let (min_ms, avg_ms, p50_ms, p95_ms, p99_ms, max_ms) = if all_lats.is_empty() {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    } else {
-        let sum_us: u128 = all_lats.iter().map(|&v| v as u128).sum();
-        let avg = (sum_us as f64 / all_lats.len() as f64) / 1000.0;
-        let min = all_lats[0] as f64 / 1000.0;
-        let max = *all_lats.last().unwrap() as f64 / 1000.0;
-        (
-            min,
-            avg,
-            percentile_us(&all_lats, 50.0),
-            percentile_us(&all_lats, 95.0),
-            percentile_us(&all_lats, 99.0),
-            max,
-        )
-    };
+    let (min_ms, avg_ms, p50_ms, p95_ms, p99_ms, max_ms) =
+        if let (Some(&first), Some(&last)) = (all_lats.first(), all_lats.last()) {
+            let sum_us: u128 = all_lats.iter().map(|&v| v as u128).sum();
+            let avg = (sum_us as f64 / all_lats.len() as f64) / 1000.0;
+            let min = first as f64 / 1000.0;
+            let max = last as f64 / 1000.0;
+            (
+                min,
+                avg,
+                percentile_us(&all_lats, 50.0),
+                percentile_us(&all_lats, 95.0),
+                percentile_us(&all_lats, 99.0),
+                max,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
 
     let req_per_sec = total_ok as f64 / duration_sec;
     let mbps = ((total_sent + total_recv) as f64 * 8.0) / duration_sec / 1_000_000.0;
@@ -845,4 +641,5 @@ fn main() {
     if total_ok == 0 {
         std::process::exit(1);
     }
+    Ok(())
 }

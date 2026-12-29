@@ -648,6 +648,14 @@ assert_eq "$(wc -l < "$HOTPLUG_LOG" | tr -d ' ')" "0" "ifdown ignored by hotplug
 ACTION="ifup" UARF_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
 assert_contains "$(cat "$HOTPLUG_LOG")" "reload_fw" "ifup triggers reload_fw when running"
 
+cat > "$HOTPLUG_MOCK" <<'EOF'
+#!/bin/sh
+[ "$1" != reload_fw ]
+EOF
+if ACTION=ifupdate UARF_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"; then
+	fail "hotplug silently accepted a failed reload"
+fi
+
 # --- Test 8: L3/L4 & Desync UCI validation, nftables rules, and flow_offload auto-downgrade ---
 setup_sandbox "l3_desync"
 UCI_ttl=64
@@ -1081,6 +1089,40 @@ start_service
 assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--no-bypass-intranet" "bypass_intranet=1 does not pass --no-bypass-intranet"
 assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=1 emits IPv4 intranet return rules"
 assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip6 daddr { ::1/128" "bypass_intranet=1 emits IPv6 intranet return rules"
+
+setup_sandbox "shared_validation"
+UCI_enabled=maybe
+assert_rejects_start_and_reload "invalid enabled"
+UCI_enabled=1
+UCI_handle_fw=2
+assert_rejects_start_and_reload "invalid handle_fw"
+UCI_handle_fw=1
+UCI_verbose=unexpected
+assert_rejects_start_and_reload "invalid verbose"
+UCI_verbose=0
+UCI_bypass_443=unexpected
+assert_rejects_start_and_reload "invalid bypass_443"
+UCI_bypass_443=1
+for UCI_queues in 0 17 65536; do
+	assert_rejects_start_and_reload "queues=$UCI_queues"
+done
+UCI_queues=16
+UCI_queue_start=65520
+start_service
+reload_fw
+UCI_queue_start=65521
+assert_rejects_start_and_reload "end of queue range overflows"
+UCI_queue_start=10010
+UCI_flow_offload=invalid
+UCI_ttl=64
+assert_rejects_start_and_reload "invalid offload even with TTL override"
+UCI_flow_offload=auto
+UCI_flow_devices=" , "
+assert_rejects_start_and_reload "empty device list"
+UCI_flow_devices=""
+UCI_custom_ua="first
+second"
+assert_rejects_start_and_reload "multiline custom UA"
 
 # --- Test 15: is_uint canonical form & oversized integer rejection matrix ---
 setup_sandbox "uint_boundaries"

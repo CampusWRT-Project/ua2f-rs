@@ -65,14 +65,12 @@ if [ -z "$VERSION" ]; then
 fi
 CLEAN_VER="${VERSION#v}"
 
-case "$CLEAN_VER" in
-  [0-9]*) ;;
-  *)
-    echo "Error: cleaned package version '$CLEAN_VER' does not start with a digit" >&2
-    exit 1
-    ;;
-esac
-
+# Both fields become path components and the version enters opkg metadata.
+if [[ ! "$CLEAN_VER" =~ ^[0-9][0-9A-Za-z.+_~-]*$ ||
+      ! "$TARGET" =~ ^[0-9A-Za-z_-]+$ ]]; then
+  echo "Error: invalid package version or target" >&2
+  exit 1
+fi
 case "$TARGET" in
   mips*)
     EXPECT_EBPF=0
@@ -183,11 +181,11 @@ for arch in "${OPKG_ARCHS[@]}"; do
     echo "Error: missing Package header in $IPK" >&2
     exit 1
   }
-  grep -qx "Version: ${CLEAN_VER}" "$IPK_WORK/control/control" || {
+  grep -Fqx "Version: ${CLEAN_VER}" "$IPK_WORK/control/control" || {
     echo "Error: Version mismatch in $IPK (expected ${CLEAN_VER})" >&2
     exit 1
   }
-  grep -qx "Architecture: ${arch}" "$IPK_WORK/control/control" || {
+  grep -Fqx "Architecture: ${arch}" "$IPK_WORK/control/control" || {
     echo "Error: Architecture mismatch in $IPK (expected ${arch})" >&2
     exit 1
   }

@@ -1,12 +1,18 @@
 use uarf_common::FlowKey;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
 pub const TCP_RST: u8 = 0x04;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpPacketInfo {
-    pub is_ipv6: bool,
+    pub family: IpFamily,
     pub ip_hdr_len: usize,
     pub l4_offset: usize,
     pub proto: u8,
@@ -68,7 +74,7 @@ pub fn parse_ip_packet(buf: &[u8]) -> Option<IpPacketInfo> {
             let frag_off = frag_field & 0x1fff;
             let mf = (frag_field & 0x2000) != 0;
             Some(IpPacketInfo {
-                is_ipv6: false,
+                family: IpFamily::V4,
                 ip_hdr_len: ihl,
                 l4_offset: ihl,
                 proto: buf[9],
@@ -124,7 +130,7 @@ pub fn parse_ip_packet(buf: &[u8]) -> Option<IpPacketInfo> {
                 }
             }
             Some(IpPacketInfo {
-                is_ipv6: true,
+                family: IpFamily::V6,
                 ip_hdr_len: 40,
                 l4_offset: offset,
                 proto: next_hdr,
@@ -177,7 +183,7 @@ pub fn parse_tcp_from_ip(buf: &[u8], ip: IpPacketInfo) -> Option<TcpPacketInfo> 
     let payload_offset = tcp_offset + data_offset;
     let payload_len = ip.ip_end - payload_offset;
 
-    let (dst_key, flow_hash) = if ip.is_ipv6 {
+    let (dst_key, flow_hash) = if ip.family == IpFamily::V6 {
         let mut dst_ip = [0u8; 16];
         dst_ip.copy_from_slice(&buf[24..40]);
         let mut tuple_bytes = [0u8; 36];
@@ -483,7 +489,7 @@ mod tests {
         let mut udp_pkt = ipv6_with_ext_headers(src, dst, 2, IPPROTO_UDP, &udp);
         udp_pkt[40] = 60; // Hop-by-Hop -> Destination Options
         let ip = parse_ip_packet(&udp_pkt).unwrap();
-        assert!(ip.is_ipv6);
+        assert_eq!(ip.family, IpFamily::V6);
         assert!(!ip.is_fragmented);
         assert_eq!(ip.frag_off, 0);
         assert_eq!(ip.ip_hdr_len, 40);

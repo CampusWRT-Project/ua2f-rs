@@ -49,8 +49,26 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+# The interface name is also used in remote shell and nft expressions.
+if [[ ! "$LAN_IFACE" =~ ^[A-Za-z0-9._@-]{1,15}$ ||
+      "$LAN_IFACE" == . || "$LAN_IFACE" == .. ]]; then
+  echo "error: invalid LAN interface" >&2
+  exit 2
+fi
+if [[ -z "$ROUTER" || "$ROUTER" == -* ]]; then
+  echo "error: invalid SSH destination" >&2
+  exit 2
+fi
+
 if [ -z "$ROUTER_IP" ]; then
     ROUTER_IP="${ROUTER#*@}"
+fi
+
+# Only a literal IPv4 address can be inserted in the DNAT rules below.
+if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+    "$ROUTER_IP" 2>/dev/null; then
+  echo "error: --router-ip must be an IPv4 address" >&2
+  exit 2
 fi
 
 if [ "$MODES_ARG" = "all" ]; then

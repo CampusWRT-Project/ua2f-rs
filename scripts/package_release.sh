@@ -73,6 +73,14 @@ fi
 # Strip optional leading 'v' so opkg Version always starts with a digit.
 CLEAN_VER="${VERSION#v}"
 
+# Both fields become path components and the version enters opkg metadata.
+if [[ ! "$CLEAN_VER" =~ ^[0-9][0-9A-Za-z.+_~-]*$ ||
+      ! "$TARGET" =~ ^[0-9A-Za-z_-]+$ ]]; then
+  echo "Error: invalid package version or target" >&2
+  exit 1
+fi
+
+
 if [ -z "$BIN_PATH" ]; then
   BIN_PATH="$ROOT/target/$TARGET/release/uarf-core"
 fi

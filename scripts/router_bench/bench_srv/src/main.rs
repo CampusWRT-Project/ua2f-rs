@@ -142,11 +142,7 @@ impl Stats {
         let rewritten_f = self.rewritten_f.load(Ordering::SeqCst);
         let leaked = self.leaked.load(Ordering::SeqCst);
         let bytes_out = self.bytes_out.load(Ordering::SeqCst);
-        let last_ua = self
-            .last_ua
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let last_ua = self.last_ua.lock().map(|g| g.clone()).unwrap_or_default();
         format!(
             "{{\"total\":{},\"rewritten_f\":{},\"leaked\":{},\"bytes_out\":{},\"last_ua\":\"{}\"}}",
             total,
@@ -214,7 +210,11 @@ impl WorkerPool {
     }
 
     fn dispatch(self: &Arc<Self>, stream: TcpStream) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound accepted sockets as well as workers when peers stop reading.
+        if st.queue.len() >= LISTEN_BACKLOG as usize {
+            return;
+        }
         st.queue.push_back(stream);
         let need_spawn = st.queue.len() > st.idle + st.spawning && st.total < self.max_workers;
         if need_spawn {
@@ -229,8 +229,9 @@ impl WorkerPool {
             let builder = thread::Builder::new()
                 .name("bench-srv-w".to_string())
                 .stack_size(WORKER_STACK_SIZE);
-            if builder.spawn(move || pool.worker_loop()).is_err() {
-                let mut st = self.state.lock().unwrap();
+            if let Err(err) = builder.spawn(move || pool.worker_loop()) {
+                eprintln!("cannot spawn benchmark worker: {err}");
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.total = st.total.saturating_sub(1);
                 st.spawning = st.spawning.saturating_sub(1);
             }
@@ -242,7 +243,7 @@ impl WorkerPool {
         let mut first_iter = true;
         loop {
             let stream = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if first_iter {
                     st.spawning = st.spawning.saturating_sub(1);
                     first_iter = false;
@@ -252,11 +253,13 @@ impl WorkerPool {
                         break s;
                     }
                     st.idle += 1;
-                    st = self.cvar.wait(st).unwrap();
+                    st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                     st.idle = st.idle.saturating_sub(1);
                 }
             };
-            handle_conn(stream, &self.stats, &self.resps, &mut req_buf);
+            if let Err(err) = handle_conn(stream, &self.stats, &self.resps, &mut req_buf) {
+                eprintln!("benchmark connection failed: {err}");
+            }
         }
     }
 }
@@ -319,7 +322,7 @@ fn parse_request_headers(hdr: &[u8]) -> Option<ParsedHeaders> {
     let ver = &rest[sp2 + 1..];
     let mut client_close = ver.starts_with(b"HTTP/1.0");
     let mut ua_range = None;
-    let mut content_length = 0usize;
+    let mut content_length = None;
 
     let mut pos = first_crlf + 2;
     while pos < hdr.len() {
@@ -347,11 +350,17 @@ fn parse_request_headers(hdr: &[u8]) -> Option<ParsedHeaders> {
                     client_close = false;
                 }
             } else if eq_ignore_ascii_case(name, b"content-length") {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    if let Ok(n) = s.parse::<usize>() {
-                        content_length = n;
-                    }
+                if !val.iter().all(u8::is_ascii_digit) {
+                    return None;
                 }
+                let length = std::str::from_utf8(val).ok()?.parse::<usize>().ok()?;
+                if content_length.is_some_and(|previous| previous != length) {
+                    return None;
+                }
+                content_length = Some(length);
+            } else if eq_ignore_ascii_case(name, b"transfer-encoding") {
+                // This fixed-length benchmark server cannot drain chunked bodies.
+                return None;
             }
         }
         pos = line_end + 2;
@@ -361,21 +370,27 @@ fn parse_request_headers(hdr: &[u8]) -> Option<ParsedHeaders> {
         path_range: (path_start, path_end),
         ua_range,
         client_close,
-        content_length,
+        content_length: content_length.unwrap_or(0),
     })
 }
 
-fn write_json_resp(stream: &mut TcpStream, body: &str, keep_alive: bool) -> io::Result<u64> {
-    let conn = if keep_alive { "keep-alive" } else { "close" };
+enum Connection {
+    Close,
+    KeepAlive,
+}
+
+fn write_json_resp(stream: &mut TcpStream, body: &str, connection: Connection) -> io::Result<()> {
+    let conn = match connection {
+        Connection::Close => "close",
+        Connection::KeepAlive => "keep-alive",
+    };
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
         body.len(),
         conn,
         body
     );
-    let bytes = resp.as_bytes();
-    stream.write_all(bytes)?;
-    Ok(bytes.len() as u64)
+    stream.write_all(resp.as_bytes())
 }
 
 fn handle_conn(
@@ -383,10 +398,10 @@ fn handle_conn(
     stats: &Stats,
     resps: &StaticResponses,
     buf: &mut [u8],
-) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let mut filled: usize = 0;
 
@@ -396,22 +411,20 @@ fn handle_conn(
                 break end;
             }
             if filled >= buf.len() {
-                let _ = stream.write_all(resps.resp_400_close);
-                return;
+                return stream.write_all(resps.resp_400_close);
             }
             match stream.read(&mut buf[filled..]) {
-                Ok(0) => return,
+                Ok(0) => return Ok(()),
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
+                Err(e) => return Err(e),
             }
         };
 
         let parsed = match parse_request_headers(&buf[..hdr_end]) {
             Some(p) => p,
             None => {
-                let _ = stream.write_all(resps.resp_400_close);
-                return;
+                return stream.write_all(resps.resp_400_close);
             }
         };
 
@@ -427,10 +440,10 @@ fn handle_conn(
                 while remain > 0 {
                     let to_read = remain.min(drain.len());
                     match stream.read(&mut drain[..to_read]) {
-                        Ok(0) => return,
+                        Ok(0) => return Ok(()),
                         Ok(n) => remain -= n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return,
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -451,9 +464,7 @@ fn handle_conn(
             } else {
                 &resps.resp_1k_close
             };
-            if stream.write_all(payload).is_err() {
-                return;
-            }
+            stream.write_all(payload)?;
             stats.record(ua, payload.len() as u64);
             should_close = !keep_alive;
         } else if path == b"/64k" || path.starts_with(b"/64k/") {
@@ -462,41 +473,29 @@ fn handle_conn(
             } else {
                 &resps.resp_64k_close
             };
-            if stream.write_all(payload).is_err() {
-                return;
-            }
+            stream.write_all(payload)?;
             stats.record(ua, payload.len() as u64);
             should_close = !keep_alive;
         } else if path == b"/4m" || path.starts_with(b"/4m/") {
-            if stream.write_all(resps.hdr_4m_close).is_err() {
-                return;
-            }
+            stream.write_all(resps.hdr_4m_close)?;
             let mut total_out = resps.hdr_4m_close.len() as u64;
             for _ in 0..FOUR_MIB_CHUNKS {
-                if stream.write_all(&resps.chunk_64k).is_err() {
-                    return;
-                }
+                stream.write_all(&resps.chunk_64k)?;
                 total_out += CHUNK_64K_SIZE as u64;
             }
             stats.record(ua, total_out);
             should_close = true;
         } else if path == b"/cps" || path.starts_with(b"/cps/") {
-            if stream.write_all(&resps.resp_cps_close).is_err() {
-                return;
-            }
+            stream.write_all(&resps.resp_cps_close)?;
             stats.record(ua, resps.resp_cps_close.len() as u64);
             should_close = true;
         } else if path == b"/__stats" {
             let body = stats.snapshot_json();
-            if write_json_resp(&mut stream, &body, false).is_err() {
-                return;
-            }
+            write_json_resp(&mut stream, &body, Connection::Close)?;
             should_close = true;
         } else if path == b"/__reset" {
             stats.reset();
-            if write_json_resp(&mut stream, "{\"ok\":true}", false).is_err() {
-                return;
-            }
+            write_json_resp(&mut stream, "{\"ok\":true}", Connection::Close)?;
             should_close = true;
         } else if path == b"/echo" || path.starts_with(b"/echo/") || path.starts_with(b"/echo?") {
             let ua_str = String::from_utf8_lossy(ua);
@@ -514,17 +513,22 @@ fn handle_conn(
                 json_escape(&peer_str),
                 json_escape(&path_str)
             );
-            if write_json_resp(&mut stream, &body, keep_alive).is_err() {
-                return;
-            }
+            write_json_resp(
+                &mut stream,
+                &body,
+                if keep_alive {
+                    Connection::KeepAlive
+                } else {
+                    Connection::Close
+                },
+            )?;
             should_close = !keep_alive;
         } else {
-            let _ = stream.write_all(resps.resp_404_close);
-            should_close = true;
+            return stream.write_all(resps.resp_404_close);
         }
 
         if should_close {
-            return;
+            return Ok(());
         }
 
         if req_end < filled {
@@ -541,7 +545,7 @@ fn print_usage() {
     eprintln!("Defaults: --listen 0.0.0.0:18080 --max-workers 512");
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     let mut addrs: Vec<String> = Vec::new();
     let mut max_workers: usize = 512;
@@ -570,7 +574,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 print_usage();
-                return;
+                return Ok(());
             }
             other => {
                 eprintln!("error: unknown argument: {}", other);
@@ -596,10 +600,11 @@ fn main() {
             std::process::exit(1);
         });
         #[cfg(unix)]
-        unsafe {
-            let _ = listen(listener.as_raw_fd(), LISTEN_BACKLOG);
+        // SAFETY: listener keeps the bound TCP descriptor live during listen.
+        if unsafe { listen(listener.as_raw_fd(), LISTEN_BACKLOG) } < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let local = listener.local_addr().unwrap();
+        let local = listener.local_addr()?;
         listeners.push((local, listener));
     }
 
@@ -610,7 +615,7 @@ fn main() {
         max_workers,
         LISTEN_BACKLOG
     );
-    let _ = io::stdout().flush();
+    io::stdout().flush()?;
 
     let mut handles = Vec::with_capacity(listeners.len());
     for (local, listener) in listeners {
@@ -633,6 +638,27 @@ fn main() {
     }
 
     for h in handles {
-        let _ = h.join();
+        h.join()
+            .map_err(|_| io::Error::other("listener thread panicked"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_ambiguous_or_unsupported_framing() {
+        for fields in [
+            "Content-Length: bad",
+            "Content-Length: 1\r\nContent-Length: 2",
+            "Transfer-Encoding: chunked",
+        ] {
+            let request = format!("POST / HTTP/1.1\r\n{fields}\r\n\r\n");
+            assert!(parse_request_headers(request.as_bytes()).is_none());
+        }
+        let request = b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(parse_request_headers(request).unwrap().content_length, 2);
     }
 }

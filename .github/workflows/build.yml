@@ -60,6 +60,7 @@ jobs:
       - name: Test OpenWrt init and release packaging scripts
         run: |
           sh scripts/test_openwrt_init.sh
+          node --test scripts/test_luci.js
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/router_bench/test_verify_readiness.py
           bash scripts/test_package_release.sh
 
@@ -77,11 +78,15 @@ jobs:
 
       - name: Compile uarf-ebpf bytecode
         run: |
+          # xtask copies the release ELF into openwrt. Hash the checkout first.
+          COMMITTED_SHA=""
+          if [ -f openwrt/uarf/files/uarf-ebpf ]; then
+            COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
+          fi
           cargo run -p xtask -- build-ebpf --release
           file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
-          if [ -f openwrt/uarf/files/uarf-ebpf ]; then
+          if [ -n "$COMMITTED_SHA" ]; then
             BUILT_SHA="$(sha256sum uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf | awk '{print $1}')"
-            COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
             echo "Built uarf-ebpf SHA256:     ${BUILT_SHA}"
             echo "Committed uarf-ebpf SHA256: ${COMMITTED_SHA}"
             if [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then

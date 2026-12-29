@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_UA_SAMPLES: usize = 32;
 pub const MAX_UA_SAMPLE_LEN: usize = 96;
@@ -13,7 +13,6 @@ pub struct UaSample {
     pub original_ua: String,
     pub hits: u64,
     pub last_seen: u64,
-    pub last_seen_mono: Instant,
 }
 
 #[derive(Default)]
@@ -21,20 +20,21 @@ pub struct UaSampleTable {
     inner: Mutex<Vec<UaSample>>,
 }
 
-fn unix_now_secs() -> u64 {
+pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn format_src_ip(raw_pkt: &[u8], is_ipv6: bool) -> String {
-    if !is_ipv6 && raw_pkt.len() >= 16 {
+fn format_src_ip(raw_pkt: &[u8]) -> String {
+    let version = raw_pkt.first().map(|b| b >> 4);
+    if version == Some(4) && raw_pkt.len() >= 16 {
         format!(
             "{}.{}.{}.{}",
             raw_pkt[12], raw_pkt[13], raw_pkt[14], raw_pkt[15]
         )
-    } else if is_ipv6 && raw_pkt.len() >= 24 {
+    } else if version == Some(6) && raw_pkt.len() >= 24 {
         let mut out = String::with_capacity(39);
         for i in 0..8 {
             if i > 0 {
@@ -74,66 +74,45 @@ impl UaSampleTable {
     }
 
     /// Non-blocking cold-path recorder: uses `try_lock()` so worker threads never stall.
-    pub fn record_packet(&self, raw_pkt: &[u8], is_ipv6: bool, raw_ua: &[u8]) {
+    pub fn record_packet(&self, raw_pkt: &[u8], raw_ua: &[u8]) {
         let Some(ua) = sanitize_ua_sample(raw_ua) else {
             return;
         };
         let Ok(mut guard) = self.inner.try_lock() else {
             return;
         };
-        let src_ip = format_src_ip(raw_pkt, is_ipv6);
+        let src_ip = format_src_ip(raw_pkt);
         let now = unix_now_secs();
         self.record_locked(&mut guard, src_ip, ua, now);
     }
 
     fn record_locked(&self, entries: &mut Vec<UaSample>, src_ip: String, ua: String, now: u64) {
-        let now_mono = Instant::now();
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|e| e.src_ip == src_ip && e.original_ua == ua)
+        // The lock serializes observations. Keep the newest sample last so eviction
+        // and display order stay deterministic even when the wall clock steps back.
+        if let Some(index) = entries
+            .iter()
+            .position(|e| e.src_ip == src_ip && e.original_ua == ua)
         {
-            existing.hits = existing.hits.saturating_add(1);
-            existing.last_seen = now;
-            existing.last_seen_mono = now_mono;
-            return;
-        }
-        if entries.len() < MAX_UA_SAMPLES {
+            let mut entry = entries.remove(index);
+            entry.hits = entry.hits.saturating_add(1);
+            entry.last_seen = now;
+            entries.push(entry);
+        } else {
+            if entries.len() == MAX_UA_SAMPLES {
+                entries.remove(0);
+            }
             entries.push(UaSample {
                 src_ip,
                 original_ua: ua,
                 hits: 1,
                 last_seen: now,
-                last_seen_mono: now_mono,
             });
-            return;
-        }
-        // Evict the least-recently-seen entry using monotonic time to avoid NTP step skew.
-        if let Some((idx, _)) = entries
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, e)| (e.last_seen_mono, e.hits))
-        {
-            entries[idx] = UaSample {
-                src_ip,
-                original_ua: ua,
-                hits: 1,
-                last_seen: now,
-                last_seen_mono: now_mono,
-            };
         }
     }
 
     pub fn snapshot(&self) -> Vec<UaSample> {
-        let mut out = match self.inner.lock() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
-        };
-        out.sort_by(|a, b| {
-            b.last_seen_mono
-                .cmp(&a.last_seen_mono)
-                .then_with(|| b.hits.cmp(&a.hits))
-        });
-        out
+        let entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        entries.iter().rev().cloned().collect()
     }
 }
 
@@ -199,12 +178,12 @@ pub fn push_json_escaped(out: &mut String, s: &str) {
 }
 
 pub fn render_stats_json(
+    ts: u64,
     meta: &StatsMeta<'_>,
     nfq: &NfqSnapshot,
     ebpf: &EbpfSnapshot,
     samples: &[UaSample],
 ) -> String {
-    let ts = unix_now_secs();
     let total_packets = nfq.packets_seen.saturating_add(ebpf.packets_seen);
     let total_ua = nfq.ua_rewritten.saturating_add(ebpf.ua_rewritten);
     let total_ttl = nfq.ttl_rewritten.saturating_add(ebpf.ttl_rewritten);
@@ -272,7 +251,11 @@ pub fn render_stats_json(
         push_json_escaped(&mut out, &item.src_ip);
         out.push_str(",\"ua\":");
         push_json_escaped(&mut out, &item.original_ua);
-        let _ = write!(out, ",\"hits\":{},\"last_seen\":{}}}", item.hits, item.last_seen);
+        let _ = write!(
+            out,
+            ",\"hits\":{},\"last_seen\":{}}}",
+            item.hits, item.last_seen
+        );
     }
     out.push_str("]}\n");
     out
@@ -284,32 +267,68 @@ pub fn write_stats_atomic(path: &Path, json: &str) -> std::io::Result<()> {
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
     }
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("uarf_stats.json"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let _ = fs::remove_file(&tmp_path);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    f.write_all(json.as_bytes())?;
-    drop(f);
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing stats filename")
+    })?;
+    // Never unlink a stale or unrelated file in a caller-selected directory.
+    for attempt in 0..16 {
+        let mut tmp_name = name.to_owned();
+        tmp_name.push(format!(".tmp.{}.{attempt}", std::process::id()));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let result = file.write_all(json.as_bytes());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp_path, path));
+        if result.is_err() {
+            if let Err(err) = fs::remove_file(&tmp_path) {
+                eprintln!("[uarf-core] stats cleanup failed: {err}");
+            }
+        }
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no unused stats temporary name",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_publish_preserves_colliding_files_and_cleans_up_on_failure() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("uarf-stats-{pid}"));
+        fs::create_dir(&dir)?;
+        let path = dir.join("stats");
+        let collision = dir.join(format!("stats.tmp.{pid}.0"));
+        fs::write(&collision, "keep")?;
+        write_stats_atomic(&path, "first")?;
+        write_stats_atomic(&path, "last")?;
+        assert_eq!(fs::read_to_string(&path)?, "last");
+        assert_eq!(fs::read_to_string(&collision)?, "keep");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(write_stats_atomic(&path, "fail").is_err());
+        fs::remove_dir(&path)?;
+        fs::remove_file(collision)?;
+        fs::remove_dir(dir)
+    }
 
     #[test]
     fn json_escaping_handles_quotes_backslashes_and_controls() {
@@ -322,9 +341,10 @@ mod tests {
     fn ua_sample_table_dedups_and_bounds_capacity() {
         let tbl = UaSampleTable::new();
         let mut pkt = [0u8; 20];
+        pkt[0] = 0x45;
         pkt[12..16].copy_from_slice(&[192, 168, 100, 208]);
-        tbl.record_packet(&pkt, false, b"Dalvik/2.1.0 (Linux; U; Android 15)");
-        tbl.record_packet(&pkt, false, b"Dalvik/2.1.0 (Linux; U; Android 15)");
+        tbl.record_packet(&pkt, b"Dalvik/2.1.0 (Linux; U; Android 15)");
+        tbl.record_packet(&pkt, b"Dalvik/2.1.0 (Linux; U; Android 15)");
         let snap = tbl.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].src_ip, "192.168.100.208");
@@ -332,9 +352,24 @@ mod tests {
 
         for i in 0..(MAX_UA_SAMPLES + 10) {
             let ua = format!("Agent-{i}");
-            tbl.record_packet(&pkt, false, ua.as_bytes());
+            tbl.record_packet(&pkt, ua.as_bytes());
         }
         assert_eq!(tbl.snapshot().len(), MAX_UA_SAMPLES);
+    }
+
+    #[test]
+    fn recency_is_independent_of_clock_steps() {
+        let table = UaSampleTable::new();
+        let mut entries = Vec::new();
+        for i in 0..MAX_UA_SAMPLES {
+            table.record_locked(&mut entries, i.to_string(), "agent".into(), 100);
+        }
+        table.record_locked(&mut entries, "0".into(), "agent".into(), 50);
+        table.record_locked(&mut entries, "new".into(), "agent".into(), 40);
+        assert_eq!(entries.len(), MAX_UA_SAMPLES);
+        assert_eq!(entries.last().unwrap().src_ip, "new");
+        assert_eq!(entries[MAX_UA_SAMPLES - 2].hits, 2);
+        assert!(!entries.iter().any(|e| e.src_ip == "1"));
     }
 
     #[test]
@@ -383,9 +418,10 @@ mod tests {
             original_ua: "okhttp/4.12.0".to_string(),
             hits: 5,
             last_seen: 1700000000,
-            last_seen_mono: Instant::now(),
         }];
-        let json = render_stats_json(&meta, &nfq, &ebpf, &samples);
+        let json = render_stats_json(1_700_000_001, &meta, &nfq, &ebpf, &samples);
+        assert!(json.contains("\"ts\":1700000001,\"uptime_s\":42"));
+        assert!(json.contains("\"last_seen\":1700000000"));
         assert!(json.contains("\"ua_rewritten\":10"));
         assert!(json.contains("\"packets_seen\":5100"));
         assert!(json.contains("\"ip\":\"192.168.100.208\""));

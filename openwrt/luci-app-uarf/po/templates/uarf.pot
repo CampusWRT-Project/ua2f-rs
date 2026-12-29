@@ -174,3 +174,18 @@ msgstr ""
 
 msgid "Comma-separated ports (e.g. 80,443). Leave empty for all ports."
 msgstr ""
+
+msgid "CR/LF characters are not allowed"
+msgstr ""
+
+msgid "Use 1–16 queues and a queue range within 0–65535."
+msgstr ""
+
+msgid "Invalid interface name"
+msgstr ""
+
+msgid "Port must be between 1 and 65535"
+msgstr ""
+
+msgid "Maximum 8 desync ports allowed"
+msgstr ""

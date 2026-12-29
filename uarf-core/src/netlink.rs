@@ -1,12 +1,14 @@
+mod conntrack;
+pub use conntrack::ConntrackDestroyListener;
+
 use std::io;
 use std::mem;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 // Netlink & Netfilter protocol constants (Linux UAPI)
 const AF_NETLINK: libc::c_int = libc::AF_NETLINK;
 const NETLINK_NETFILTER: libc::c_int = 12;
 const SOL_NETLINK: libc::c_int = 270;
-const NETLINK_ADD_MEMBERSHIP: libc::c_int = 1;
 const NETLINK_NO_ENOBUFS: libc::c_int = 5;
 
 const NLM_F_REQUEST: u16 = 0x01;
@@ -17,12 +19,7 @@ const NLA_F_NESTED: u16 = 1 << 15;
 const NLA_TYPE_MASK: u16 = !(1 << 15 | 1 << 14);
 
 const NFNETLINK_V0: u8 = 0;
-const NFNL_SUBSYS_CTNETLINK: u16 = 1;
 const NFNL_SUBSYS_QUEUE: u16 = 3;
-
-// Conntrack netlink message types & groups
-const IPCTNL_MSG_CT_DELETE: u16 = 2;
-const NFNLGRP_CONNTRACK_DESTROY: libc::c_int = 3;
 
 // Conntrack attributes (enum ctattr_type)
 const CTA_MARK: u16 = 8;
@@ -64,24 +61,6 @@ const RECEIVE_BUFFER_LEN: usize = 69632;
 pub const NF_DROP: u32 = 0;
 const NF_ACCEPT: u32 = 1;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NlMsgHdr {
-    nlmsg_len: u32,
-    nlmsg_type: u16,
-    nlmsg_flags: u16,
-    nlmsg_seq: u32,
-    nlmsg_pid: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NfGenMsg {
-    nfgen_family: u8,
-    version: u8,
-    res_id: u16, // big-endian
-}
-
 #[inline]
 const fn nla_align(len: usize) -> usize {
     (len + 3) & !3
@@ -107,26 +86,14 @@ impl<'a> NlMsgBuilder<'a> {
         family: u8,
         res_id: u16,
     ) -> Self {
-        let hdr = NlMsgHdr {
-            nlmsg_len: 0,
-            nlmsg_type: msg_type,
-            nlmsg_flags: flags,
-            nlmsg_seq: seq,
-            nlmsg_pid: 0,
-        };
-        let gen = NfGenMsg {
-            nfgen_family: family,
-            version: NFNETLINK_V0,
-            res_id: res_id.to_be(),
-        };
-        let hdr_bytes = unsafe {
-            std::slice::from_raw_parts(&hdr as *const _ as *const u8, mem::size_of::<NlMsgHdr>())
-        };
-        let gen_bytes = unsafe {
-            std::slice::from_raw_parts(&gen as *const _ as *const u8, mem::size_of::<NfGenMsg>())
-        };
-        buf[..16].copy_from_slice(hdr_bytes);
-        buf[16..20].copy_from_slice(gen_bytes);
+        // Netlink uses native byte order except for the nfgenmsg resource ID.
+        buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+        buf[6..8].copy_from_slice(&flags.to_ne_bytes());
+        buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+        buf[12..16].fill(0);
+        buf[16] = family;
+        buf[17] = NFNETLINK_V0;
+        buf[18..20].copy_from_slice(&res_id.to_be_bytes());
         Self { buf, pos: 20 }
     }
 
@@ -168,7 +135,8 @@ impl<'a> NlMsgBuilder<'a> {
     }
 }
 
-fn open_nf_netlink_socket(rcvbuf_bytes: i32) -> io::Result<RawFd> {
+fn open_nf_netlink_socket(rcvbuf_bytes: i32, timeout: libc::timeval) -> io::Result<OwnedFd> {
+    // SAFETY: Netlink socket creation takes only integer arguments and returns a fresh descriptor or -1.
     let fd = unsafe {
         libc::socket(
             AF_NETLINK,
@@ -180,36 +148,56 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32) -> io::Result<RawFd> {
         return Err(io::Error::last_os_error());
     }
 
-    let one: libc::c_int = 1;
-    unsafe {
-        let _ = libc::setsockopt(
-            fd,
-            SOL_NETLINK,
-            NETLINK_NO_ENOBUFS,
-            &one as *const _ as *const libc::c_void,
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
+    // SAFETY: The fresh descriptor is nonnegative and has no previous Rust owner.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    // A blocking receiver could prevent shutdown. Buffer sizing below is best effort.
+    // SAFETY: timeout is a live timeval. The descriptor remains owned through the call.
+    if unsafe {
+        libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUFFORCE,
-            &rcvbuf_bytes as *const _ as *const libc::c_void,
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf_bytes as *const _ as *const libc::c_void,
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+            libc::SO_RCVTIMEO,
+            &timeout as *const _ as *const libc::c_void,
+            mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let tune = |level, option, value: libc::c_int| {
+        // SAFETY: These options read exactly one live c_int on the owned netlink socket.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                option,
+                &value as *const _ as *const libc::c_void,
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(err) = tune(SOL_NETLINK, NETLINK_NO_ENOBUFS, 1) {
+        eprintln!("[uarf-core] cannot suppress ENOBUFS: {err}");
+    }
+    // SO_RCVBUF is capped by rmem_max. Only use it if the privileged option failed.
+    if let Err(err) = tune(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, rcvbuf_bytes)
+        .or_else(|_| tune(libc::SOL_SOCKET, libc::SO_RCVBUF, rcvbuf_bytes))
+    {
+        eprintln!("[uarf-core] using default netlink receive buffer: {err}");
     }
 
+    // SAFETY: A zeroed sockaddr_nl has valid integer fields and clears the reserved padding.
     let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
     addr.nl_family = AF_NETLINK as libc::sa_family_t;
     addr.nl_pid = 0;
     addr.nl_groups = 0;
 
+    // SAFETY: The initialized sockaddr_nl stays live and bind receives its exact size.
     let ret = unsafe {
         libc::bind(
             fd,
@@ -218,19 +206,19 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32) -> io::Result<RawFd> {
         )
     };
     if ret < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(err);
+        return Err(io::Error::last_os_error());
     }
-    Ok(fd)
+    Ok(socket)
 }
 
 fn send_to_kernel(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    // SAFETY: Zero is valid for every sockaddr_nl field and addresses kernel port zero.
     let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
     addr.nl_family = AF_NETLINK as libc::sa_family_t;
     addr.nl_pid = 0;
     addr.nl_groups = 0;
 
+    // SAFETY: The initialized kernel address and data slice remain live for their supplied lengths.
     let n = unsafe {
         libc::sendto(
             fd,
@@ -248,23 +236,41 @@ fn send_to_kernel(fd: RawFd, data: &[u8]) -> io::Result<()> {
     }
 }
 
-fn recv_ack(fd: RawFd) -> io::Result<()> {
+fn recv_ack(fd: RawFd, seq: u32) -> io::Result<()> {
     let mut buf = [0u8; 512];
+    // SAFETY: recv can write at most buf.len() bytes into this exclusively borrowed array.
     let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    let n = n as usize;
-    if n >= 20 {
-        let msg_type = u16::from_ne_bytes([buf[4], buf[5]]);
-        if msg_type == NLMSG_ERROR {
-            let err_code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
-            if err_code != 0 {
-                return Err(io::Error::from_raw_os_error(-err_code));
-            }
-        }
+    parse_ack(&buf[..n as usize], seq)
+}
+
+fn parse_ack(buf: &[u8], seq: u32) -> io::Result<()> {
+    let Some((length, _)) = buf.split_first_chunk::<4>() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing netlink length",
+        ));
+    };
+    if !(20..=buf.len()).contains(&(u32::from_ne_bytes(*length) as usize))
+        || buf[4..6] != NLMSG_ERROR.to_ne_bytes()
+        || buf[8..12] != seq.to_ne_bytes()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected netlink acknowledgement",
+        ));
     }
-    Ok(())
+    let code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    match code.checked_neg() {
+        Some(0) => Ok(()),
+        Some(errno) if errno > 0 => Err(io::Error::from_raw_os_error(errno)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid netlink errno",
+        )),
+    }
 }
 
 /// Parsed view into a received `NFQNL_MSG_PACKET` inside the worker's reusable receive buffer.
@@ -314,9 +320,9 @@ pub(crate) fn retry_queue_busy<T>(
     mut open: impl FnMut() -> io::Result<T>,
     mut pause: impl FnMut() -> bool,
 ) -> io::Result<T> {
-    for attempt in 0..=40 {
+    for _ in 0..40 {
         match open() {
-            Err(err) if err.raw_os_error() == Some(libc::EBUSY) && attempt < 40 => {
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
                 if !pause() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
@@ -324,7 +330,7 @@ pub(crate) fn retry_queue_busy<T>(
             result => return result,
         }
     }
-    unreachable!()
+    open()
 }
 
 fn replacement_range(payload_range: Option<(usize, usize)>, len: usize) -> Option<(usize, usize)> {
@@ -357,7 +363,7 @@ fn normalize_bind_error(err: io::Error, queue_num: u16, listing: Option<&str>) -
 
 /// Native Netlink NFQUEUE socket bound to one queue number, with reusable buffers (zero per-packet heap allocation).
 pub struct NfqSocket {
-    fd: RawFd,
+    fd: OwnedFd,
     queue_num: u16,
     seq: u32,
     recv_buf: Box<[u8]>,
@@ -366,23 +372,13 @@ pub struct NfqSocket {
 
 impl NfqSocket {
     pub fn open(queue_num: u16, queue_maxlen: u32, copy_range: u32) -> io::Result<Self> {
-        let fd = open_nf_netlink_socket(2 * 1024 * 1024)?;
-
-        // Set a short receive timeout so worker threads can react cleanly to shutdown signals.
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 250_000,
-        };
-        unsafe {
-            let _ = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &tv as *const _ as *const libc::c_void,
-                mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-
+        let fd = open_nf_netlink_socket(
+            2 * 1024 * 1024,
+            libc::timeval {
+                tv_sec: 0,
+                tv_usec: 250_000,
+            },
+        )?;
         let mut sock = Self {
             fd,
             queue_num,
@@ -416,8 +412,8 @@ impl NfqSocket {
         let cmd = [NFQNL_CFG_CMD_BIND, 0, 0, 0]; // command, _pad, pf(be16=0)
         b.put_attr(NFQA_CFG_CMD, &cmd);
         let msg = b.finish();
-        send_to_kernel(self.fd, msg)?;
-        if let Err(err) = recv_ack(self.fd) {
+        send_to_kernel(self.fd.as_raw_fd(), msg)?;
+        if let Err(err) = recv_ack(self.fd.as_raw_fd(), seq) {
             let listing = if err.raw_os_error() == Some(libc::EPERM) {
                 std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue").ok()
             } else {
@@ -453,8 +449,8 @@ impl NfqSocket {
         b.put_u32_be(NFQA_CFG_FLAGS, flags);
         b.put_u32_be(NFQA_CFG_MASK, flags);
         let msg = b.finish();
-        send_to_kernel(self.fd, msg)?;
-        recv_ack(self.fd)?;
+        send_to_kernel(self.fd.as_raw_fd(), msg)?;
+        recv_ack(self.fd.as_raw_fd(), seq)?;
 
         Ok(())
     }
@@ -465,9 +461,10 @@ impl NfqSocket {
     where
         F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
     {
+        // SAFETY: recv writes at most recv_buf.len() bytes. MSG_TRUNC lengths are rejected below.
         let n = unsafe {
             libc::recv(
-                self.fd,
+                self.fd.as_raw_fd(),
                 self.recv_buf.as_mut_ptr() as *mut libc::c_void,
                 self.recv_buf.len(),
                 libc::MSG_TRUNC,
@@ -499,7 +496,7 @@ impl NfqSocket {
                 self.recv_buf[offset + 2],
                 self.recv_buf[offset + 3],
             ]) as usize;
-            if nlmsg_len < 20 || offset + nlmsg_len > total_len {
+            if nlmsg_len < 20 || nlmsg_len > total_len - offset {
                 break;
             }
             let nlmsg_type =
@@ -568,7 +565,7 @@ impl NfqSocket {
 
         let Some((s, e)) = modified_payload_range else {
             let msg = b.finish();
-            return send_to_kernel(self.fd, msg);
+            return send_to_kernel(self.fd.as_raw_fd(), msg);
         };
 
         // Scatter-gather sendmsg: header + NFQA_PAYLOAD nla_hdr + in-place modified payload + align pad.
@@ -607,16 +604,19 @@ impl NfqSocket {
                 iov_len: pad_len,
             },
         ];
+        // SAFETY: Zeroed integer port and group fields select the kernel as the netlink destination.
         let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
         addr.nl_family = AF_NETLINK as libc::sa_family_t;
 
+        // SAFETY: Null pointers and zero counts describe empty iov and control buffers in msghdr.
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_name = &mut addr as *mut _ as *mut libc::c_void;
         msg.msg_namelen = mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
         msg.msg_iov = iov.as_mut_ptr();
         msg.msg_iovlen = if pad_len > 0 { 3 } else { 2 };
 
-        let n = unsafe { libc::sendmsg(self.fd, &msg, 0) };
+        // SAFETY: The address, iovec array, header, payload and padding live until sendmsg returns.
+        let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, 0) };
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -628,7 +628,6 @@ impl NfqSocket {
 impl Drop for NfqSocket {
     fn drop(&mut self) {
         if !self.bound {
-            unsafe { libc::close(self.fd) };
             return;
         }
         let mut cfg_buf = [0u8; 128];
@@ -643,8 +642,9 @@ impl Drop for NfqSocket {
         );
         let cmd = [NFQNL_CFG_CMD_UNBIND, 0, 0, 0];
         b.put_attr(NFQA_CFG_CMD, &cmd);
-        let _ = send_to_kernel(self.fd, b.finish());
-        unsafe { libc::close(self.fd) };
+        if let Err(err) = send_to_kernel(self.fd.as_raw_fd(), b.finish()) {
+            eprintln!("[uarf-core] cannot unbind queue {}: {err}", self.queue_num);
+        }
     }
 }
 
@@ -717,261 +717,5 @@ fn parse_ct_attrs(attrs: &[u8], ct_id: &mut Option<u32>, ct_mark: &mut u32) {
     }
 }
 
-/// Subscribes to `NFNLGRP_CONNTRACK_DESTROY` multicast events to immediately reclaim session state.
-pub struct ConntrackDestroyListener {
-    fd: RawFd,
-    buf: Box<[u8; 4096]>,
-}
-
-impl ConntrackDestroyListener {
-    pub fn open() -> io::Result<Self> {
-        let fd = open_nf_netlink_socket(256 * 1024)?;
-        let group = NFNLGRP_CONNTRACK_DESTROY;
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                SOL_NETLINK,
-                NETLINK_ADD_MEMBERSHIP,
-                &group as *const _ as *const libc::c_void,
-                mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            return Err(err);
-        }
-        let tv = libc::timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
-        unsafe {
-            let _ = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &tv as *const _ as *const libc::c_void,
-                mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-        Ok(Self {
-            fd,
-            buf: Box::new([0u8; 4096]),
-        })
-    }
-
-    pub fn poll_destroyed<F: FnMut(u32)>(&mut self, mut on_destroy: F) -> io::Result<()> {
-        let n = unsafe {
-            libc::recv(
-                self.fd,
-                self.buf.as_mut_ptr() as *mut libc::c_void,
-                self.buf.len(),
-                0,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock
-                || err.kind() == io::ErrorKind::TimedOut
-                || err.kind() == io::ErrorKind::Interrupted
-            {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        let total_len = n as usize;
-        let mut offset = 0usize;
-        while offset + 20 <= total_len {
-            let nlmsg_len = u32::from_ne_bytes([
-                self.buf[offset],
-                self.buf[offset + 1],
-                self.buf[offset + 2],
-                self.buf[offset + 3],
-            ]) as usize;
-            if nlmsg_len < 20 || offset + nlmsg_len > total_len {
-                break;
-            }
-            let nlmsg_type = u16::from_ne_bytes([self.buf[offset + 4], self.buf[offset + 5]]);
-            if nlmsg_type == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE) {
-                let mut ct_id = None;
-                let mut ct_mark = 0u32;
-                parse_ct_attrs(
-                    &self.buf[offset + 20..offset + nlmsg_len],
-                    &mut ct_id,
-                    &mut ct_mark,
-                );
-                if let Some(id) = ct_id {
-                    on_destroy(id);
-                }
-            }
-            offset += nlmsg_align(nlmsg_len);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ConntrackDestroyListener {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    fn packet_message(len: usize, ipv6: bool, original_len: Option<u32>) -> Vec<u8> {
-        let mut pkt = vec![0x5a; len];
-        if ipv6 {
-            pkt[0] = 0x60;
-            pkt[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
-            pkt[6] = 17;
-        } else {
-            pkt[0] = 0x45;
-            pkt[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-            pkt[9] = 17;
-        }
-        let mut msg = vec![0; RECEIVE_BUFFER_LEN];
-        let mut b = NlMsgBuilder::new(&mut msg, 0, 0, 1, 0, 10010);
-        assert!(b.put_u32_be(NFQA_PACKET_HDR, 123));
-        if let Some(cap_len) = original_len {
-            assert!(b.put_u32_be(NFQA_CAP_LEN, cap_len));
-        }
-        assert!(b.put_attr(NFQA_PAYLOAD, &pkt));
-        let msg_len = b.finish().len();
-        msg.truncate(msg_len);
-        msg
-    }
-
-    #[test]
-    fn full_large_udp_copies_and_maximum_nla_payload_are_complete() {
-        for len in [16000, 16001, 16384, 60000, MAX_PACKET_COPY as usize] {
-            for ipv6 in [false, true] {
-                let msg = packet_message(len, ipv6, Some(len as u32));
-                let view = parse_nfq_packet(&msg[20..], 20).unwrap();
-                assert!(view.complete_payload(&msg), "len={len}, ipv6={ipv6}");
-                let (start, end) = view.payload_range.unwrap();
-                assert_eq!(end - start, len);
-                assert_eq!(msg[end - 1], 0x5a);
-                assert_eq!(
-                    replacement_range(view.payload_range, len),
-                    Some((start, end))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn cap_len_and_declared_ip_lengths_detect_truncated_copies() {
-        for ipv6 in [false, true] {
-            let msg = packet_message(16000, ipv6, Some(60000));
-            let view = parse_nfq_packet(&msg[20..], 20).unwrap();
-            assert_eq!(view.original_len, Some(60000));
-            assert!(!view.complete_payload(&msg));
-
-            // Also guard missing CAP_LEN (e.g. older kernels), before the IP
-            // parser can clamp the declared length to the copied prefix.
-            let mut msg = packet_message(16000, ipv6, None);
-            let view = parse_nfq_packet(&msg[20..], 20).unwrap();
-            let (start, _) = view.payload_range.unwrap();
-            let field = if ipv6 { start + 4 } else { start + 2 };
-            msg[field..field + 2].copy_from_slice(&60000u16.to_be_bytes());
-            assert!(!view.complete_payload(&msg));
-
-            // Maximum legal IP sizes can exceed the NLA payload ceiling.
-            let msg = packet_message(
-                MAX_PACKET_COPY as usize,
-                ipv6,
-                Some(if ipv6 { 65575 } else { 65535 }),
-            );
-            assert!(!parse_nfq_packet(&msg[20..], 20)
-                .unwrap()
-                .complete_payload(&msg));
-        }
-    }
-
-    #[test]
-    fn replacement_bounds_allow_shrinking_but_not_expansion_or_nla_overflow() {
-        assert_eq!(replacement_range(Some((100, 200)), 50), Some((100, 150)));
-        assert_eq!(replacement_range(Some((100, 200)), 101), None);
-        assert_eq!(replacement_range(None, 1), None);
-        assert_eq!(replacement_range(Some((200, 100)), 1), None);
-        assert_eq!(replacement_range(Some((0, 70000)), 65532), None);
-        let mut buf = vec![0; 70000];
-        let mut b = NlMsgBuilder::new(&mut buf, 0, 0, 1, 0, 0);
-        assert!(!b.put_attr(NFQA_PAYLOAD, &vec![0; 65532]));
-    }
-
-    #[test]
-    fn retry_busy_succeeds_after_handover_and_is_bounded() {
-        let calls = Cell::new(0);
-        let pauses = Cell::new(0);
-        let result = retry_queue_busy(
-            || {
-                calls.set(calls.get() + 1);
-                if calls.get() < 4 {
-                    Err(io::Error::from_raw_os_error(libc::EBUSY))
-                } else {
-                    Ok(42)
-                }
-            },
-            || {
-                pauses.set(pauses.get() + 1);
-                true
-            },
-        )
-        .unwrap();
-        assert_eq!((result, calls.get(), pauses.get()), (42, 4, 3));
-        calls.set(0);
-        pauses.set(0);
-        let err = retry_queue_busy::<()>(
-            || {
-                calls.set(calls.get() + 1);
-                Err(io::Error::from_raw_os_error(libc::EBUSY))
-            },
-            || {
-                pauses.set(pauses.get() + 1);
-                true
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
-        assert_eq!((calls.get(), pauses.get()), (41, 40));
-    }
-
-    #[test]
-    fn retry_busy_never_retries_other_errors_and_obeys_shutdown() {
-        let err = retry_queue_busy::<()>(
-            || Err(io::Error::from_raw_os_error(libc::EPERM)),
-            || panic!("must not pause for EPERM"),
-        )
-        .unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
-        let err =
-            retry_queue_busy::<()>(|| Err(io::Error::from_raw_os_error(libc::EBUSY)), || false)
-                .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-    }
-
-    #[test]
-    fn bind_permission_error_is_busy_only_with_kernel_owner_evidence() {
-        for listing in [None, Some(""), Some("10011 42 0 2 65531\n")] {
-            let err =
-                normalize_bind_error(io::Error::from_raw_os_error(libc::EPERM), 10010, listing);
-            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
-        }
-        let err = normalize_bind_error(
-            io::Error::from_raw_os_error(libc::EPERM),
-            10010,
-            Some("10010 42 0 2 65531\n"),
-        );
-        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
-        let err = normalize_bind_error(
-            io::Error::from_raw_os_error(libc::EINVAL),
-            10010,
-            Some("10010 42 0 2 65531\n"),
-        );
-        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
-    }
-}
+mod tests;

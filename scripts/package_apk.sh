@@ -19,7 +19,16 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
-test -f "$BIN" && test -f "$EBPF"
+if [[ ! -f "$BIN" || ! -f "$EBPF" ]]; then
+  echo "Error: --bin and --ebpf must be existing files" >&2
+  exit 1
+fi
+if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+_~-]*$ ||
+      ! "$I18N_VERSION" =~ ^[0-9][0-9A-Za-z.+_~-]*$ ||
+      ! "$ARCH" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "Error: invalid APK version or architecture" >&2
+  exit 1
+fi
 for tool in "$APK_TOOL" "$FAKEROOT" "$PO2LMO"; do command -v "$tool" >/dev/null; done
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"

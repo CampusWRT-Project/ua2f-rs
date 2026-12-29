@@ -175,7 +175,7 @@ normalize_iface_csv() {
 		}
 	}
 	END {
-		if (bad) exit 1
+		if (bad || (strict == "1" && out == "")) exit 1
 		print out
 	}'
 }
@@ -561,9 +561,8 @@ setup_firewall() (
 			use_own_ft=0
 			;;
 		*)
-			log_msg warn "unknown flow_offload mode '${flow_offload}'; treating as none"
-			disable_fw4_offload || return 1
-			use_own_ft=0
+			log_msg err "invalid flow_offload mode"
+			return 1
 			;;
 	esac
 
@@ -612,7 +611,45 @@ setup_firewall() (
 	return 1
 )
 
+# Keep invalid values distinct from omitted options. In particular, an invalid
+# enabled or handle_fw option must not trigger removal of working dispatch.
+read_flag() {
+	local flag
+	config_get flag main "$1" "$2"
+	case "$flag" in
+		1|on|true|yes|enabled) printf '1\n' ;;
+		0|off|false|no|disabled) printf '0\n' ;;
+		*)
+			log_msg err "invalid boolean option '$1'"
+			return 1
+			;;
+	esac
+}
+
 read_and_validate_core_uci() {
+	verbose="$(read_flag verbose 0)" || return 1
+	bypass_443="$(read_flag bypass_443 1)" || return 1
+	config_get flow_offload main flow_offload "auto"
+	case "$flow_offload" in
+		auto|hardware|software|none|0|off) ;;
+		*)
+			log_msg err "invalid flow_offload mode"
+			return 1
+			;;
+	esac
+	config_get flow_devices main flow_devices ""
+	if [ -n "$flow_devices" ] && ! normalize_iface_csv "$flow_devices" 1 >/dev/null; then
+		log_msg err "invalid flow_devices"
+		return 1
+	fi
+	config_get custom_ua main custom_ua ""
+	case "$custom_ua" in
+		*'
+'*|*"$(printf '\r')"*)
+			log_msg err "custom_ua must not contain CR or LF characters"
+			return 1
+			;;
+	esac
 	config_get queues main queues 4
 	config_get queue_start main queue_start 10010
 	config_get lan_iface main lan_iface "br-lan"
@@ -621,7 +658,10 @@ read_and_validate_core_uci() {
 		log_msg err "invalid non-numeric queue configuration (queue_start='${queue_start}', queues='${queues}')"
 		return 1
 	fi
-	[ "$queues" -lt 1 ] && queues=1
+	if [ "$queues" -lt 1 ] || [ "$queues" -gt 16 ]; then
+		log_msg err "invalid worker queue count; expected 1..16"
+		return 1
+	fi
 	queue_end=$((queue_start + queues - 1))
 	if [ "$queue_start" -gt 65535 ] || [ "$queue_end" -gt 65535 ]; then
 		log_msg err "NFQUEUE range ${queue_start}-${queue_end} exceeds 65535"
@@ -632,7 +672,7 @@ read_and_validate_core_uci() {
 		return 1
 	fi
 
-	config_get_bool ebpf_enabled main ebpf_enabled 1
+	ebpf_enabled="$(read_flag ebpf_enabled 1)" || return 1
 	config_get ebpf_dir main ebpf_dir "ingress"
 	case "$ebpf_dir" in
 		ingress|egress) ;;
@@ -641,21 +681,21 @@ read_and_validate_core_uci() {
 			return 1
 			;;
 	esac
-	config_get_bool bypass_intranet main bypass_intranet 1
+	bypass_intranet="$(read_flag bypass_intranet 1)" || return 1
 	config_get ttl main ttl 0
 	if ! is_uint "$ttl" || [ "$ttl" -gt 255 ]; then
 		log_msg err "invalid ttl '${ttl}'; expected 0..255"
 		return 1
 	fi
-	config_get_bool ipid_zero main ipid_zero 0
-	config_get_bool tcp_ts_clear main tcp_ts_clear 0
+	ipid_zero="$(read_flag ipid_zero 0)" || return 1
+	tcp_ts_clear="$(read_flag tcp_ts_clear 0)" || return 1
 	config_get tcp_win main tcp_win 0
 	if ! is_uint "$tcp_win" || [ "$tcp_win" -gt 65535 ]; then
 		log_msg err "invalid tcp_win '${tcp_win}'; expected 0..65535"
 		return 1
 	fi
-	config_get_bool block_quic main block_quic 0
-	config_get_bool desync_reorder main desync_reorder 0
+	block_quic="$(read_flag block_quic 0)" || return 1
+	desync_reorder="$(read_flag desync_reorder 0)" || return 1
 	config_get desync_reorder_bytes main desync_reorder_bytes 1500
 	if ! is_uint "$desync_reorder_bytes" || [ "$desync_reorder_bytes" -gt 1048576 ]; then
 		log_msg err "invalid desync_reorder_bytes '${desync_reorder_bytes}'; expected 0..1048576"
@@ -666,7 +706,7 @@ read_and_validate_core_uci() {
 		log_msg err "invalid desync_reorder_packets '${desync_reorder_packets}'; expected 0..255"
 		return 1
 	fi
-	config_get_bool desync_inject main desync_inject 0
+	desync_inject="$(read_flag desync_inject 0)" || return 1
 	config_get desync_inject_ttl main desync_inject_ttl 3
 	if ! is_uint "$desync_inject_ttl" || [ "$desync_inject_ttl" -gt 8 ]; then
 		log_msg err "invalid desync_inject_ttl '${desync_inject_ttl}'; expected 0..8"
@@ -686,17 +726,14 @@ read_and_validate_core_uci() {
 }
 
 apply_uci_firewall() {
-	local queues queue_start queue_end lan_iface bypass_443 bypass_intranet flow_offload flow_devices
+	local verbose custom_ua queues queue_start queue_end lan_iface bypass_443 bypass_intranet flow_offload flow_devices
 	local ebpf_enabled ebpf_dir ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
 	local bypass_443_orig desync_inject_skip_443=0
 	local has_l3_l4=0 per_packet_l3=0
 	read_and_validate_core_uci || return 1
 
-	config_get_bool bypass_443 main bypass_443 1
 	bypass_443_orig="$bypass_443"
-	config_get flow_offload main flow_offload "auto"
-	config_get flow_devices main flow_devices ""
 
 	if [ "$ttl" -gt 0 ]; then
 		flow_offload="none"
@@ -863,12 +900,13 @@ start_service() {
 	# invocation before it can touch the firewall with stale configuration.
 	cancel_reconcile
 
+	local bypass_443 flow_offload flow_devices
 	local enabled custom_ua queues queue_start queue_end lan_iface ebpf_enabled ebpf_dir handle_fw verbose
 	local bypass_intranet
 	local ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
 
-	config_get_bool enabled main enabled 0
+	enabled="$(read_flag enabled 0)" || return 1
 	if [ "$enabled" -ne 1 ]; then
 		cleanup_firewall
 		UARF_START_RC=0
@@ -884,16 +922,7 @@ start_service() {
 
 	read_and_validate_core_uci || return 1
 
-	config_get custom_ua main custom_ua ""
-	case "$custom_ua" in
-		*'
-'*|*$(printf '\r')*)
-			log_msg err "custom_ua must not contain CR or LF characters"
-			return 1
-			;;
-	esac
-	config_get_bool handle_fw main handle_fw 1
-	config_get_bool verbose main verbose 0
+	handle_fw="$(read_flag handle_fw 1)" || return 1
 
 	if [ "$handle_fw" -eq 1 ]; then
 		apply_uci_firewall || return 1
@@ -958,10 +987,10 @@ reload_fw() {
 	config_load uarf
 
 	local enabled handle_fw
-	config_get_bool enabled main enabled 0
+	enabled="$(read_flag enabled 0)" || return 1
 	[ "$enabled" -eq 1 ] || return 0
 
-	config_get_bool handle_fw main handle_fw 1
+	handle_fw="$(read_flag handle_fw 1)" || return 1
 	[ "$handle_fw" -eq 1 ] || return 0
 
 	apply_uci_firewall
@@ -980,10 +1009,12 @@ restart() {
 	local UARF_RESTARTING=1
 	local enabled handle_fw rc=0 old_pids=""
 	config_load uarf
-	config_get_bool enabled main enabled 0
-	config_get_bool handle_fw main handle_fw 1
-	if [ "$enabled" -eq 1 ] && [ "$handle_fw" -eq 1 ]; then
+	enabled="$(read_flag enabled 0)" || return 1
+	handle_fw="$(read_flag handle_fw 1)" || return 1
+	if [ "$enabled" -eq 1 ]; then
 		( read_and_validate_core_uci ) || return 1
+	fi
+	if [ "$enabled" -eq 1 ] && [ "$handle_fw" -eq 1 ]; then
 		cancel_reconcile
 		# Install the safe path BEFORE the old TC/core is stopped. Failure must
 		# leave the old daemon and dispatch intact, not open a restart gap.

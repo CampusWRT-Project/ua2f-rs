@@ -202,17 +202,32 @@ impl Stats {
 }
 
 #[cfg(feature = "user")]
+// SAFETY: repr(C) IP bytes, port, family byte and explicit pad fill the 20-byte key.
 unsafe impl aya::Pod for FlowKey {}
 #[cfg(feature = "user")]
+// SAFETY: The byte array, two u32s, fill byte and three pad bytes accept every bit pattern.
 unsafe impl aya::Pod for UaTemplate {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) integer fields and explicit tail padding occupy all 40 bytes, with no references.
 unsafe impl aya::Pod for PacketConfig {}
 #[cfg(feature = "user")]
+// SAFETY: All fields are consecutive u64 counters with no padding or invalid bit patterns.
 unsafe impl aya::Pod for Stats {}
 
 #[cfg(test)]
 mod tests {
     use super::{PacketConfig, Stats, DESYNC_MAX_PORTS};
+
+    #[test]
+    fn shared_map_layout_matches_the_prebuilt_object() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<super::FlowKey>(), 20);
+        assert_eq!(size_of::<super::UaTemplate>(), 268);
+        assert_eq!(size_of::<Stats>(), 88);
+        assert_eq!(size_of::<PacketConfig>(), 40);
+        assert_eq!(offset_of!(PacketConfig, desync_ports), 20);
+        assert_eq!(offset_of!(PacketConfig, clear_ecn), 36);
+    }
 
     fn cfg_with_ports(ports: &[u16]) -> PacketConfig {
         let mut cfg = PacketConfig::default();

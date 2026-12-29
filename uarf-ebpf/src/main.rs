@@ -105,16 +105,19 @@ fn hash_ipv4_flow(buf: &[u8; BUF_CAP], tcp_off: usize) -> u32 {
 
 #[inline(always)]
 fn pkt_at(buf: &[u8; BUF_CAP], idx: usize) -> u8 {
+    // SAFETY: Masking a 256-byte array index keeps the volatile byte read inside the borrowed buffer.
     unsafe { core::ptr::read_volatile(&buf[idx & (BUF_CAP - 1)]) }
 }
 
 #[inline(always)]
 fn read_u32(p: &u32) -> u32 {
+    // SAFETY: The shared reference guarantees a live, aligned u32 for this volatile read.
     unsafe { core::ptr::read_volatile(p) }
 }
 
 #[inline(always)]
 fn write_u32(p: &mut u32, v: u32) {
+    // SAFETY: The exclusive reference guarantees a writable, aligned u32 for this volatile store.
     unsafe { core::ptr::write_volatile(p, v) }
 }
 
@@ -140,6 +143,7 @@ fn rewrite_tcp_syn_opts(
             pkt_at(&sc.pkt, (l4_off + 15) & 0x7f),
         ]);
         if old_win_be != new_win_be {
+            // SAFETY: The live local supplies two window bytes. The helper bounds-checks the TC skb write.
             let stored = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -150,6 +154,7 @@ fn rewrite_tcp_syn_opts(
                 )
             };
             if stored == 0 {
+                // SAFETY: The TCP window delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let csum_ok = unsafe {
                     bpf_l4_csum_replace(
                         skb,
@@ -161,6 +166,7 @@ fn rewrite_tcp_syn_opts(
                 } == 0;
                 if csum_ok {
                     if let Some(stats) = STATS.get_ptr_mut(0) {
+                        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned tcp_win_rewritten counter.
                         unsafe { (*stats).tcp_win_rewritten += 1 };
                     }
                 }
@@ -174,6 +180,7 @@ fn rewrite_tcp_syn_opts(
             let new_flags = cur_flags & !0xc0;
             let old_word_be = u16::from_ne_bytes([doff_byte, cur_flags]);
             let new_word_be = u16::from_ne_bytes([doff_byte, new_flags]);
+            // SAFETY: The live local supplies one flags byte. The helper bounds-checks the TC skb write.
             let stored = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -184,6 +191,7 @@ fn rewrite_tcp_syn_opts(
                 )
             };
             if stored == 0 {
+                // SAFETY: The TCP flags delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let _ = unsafe {
                     bpf_l4_csum_replace(
                         skb,
@@ -217,6 +225,7 @@ fn rewrite_ipv4_l3(
         ]);
         if old_id_be != 0 {
             let new_id: u16 = 0;
+            // SAFETY: The live local supplies two IP ID bytes. The helper bounds-checks the TC skb write.
             let stored = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -227,6 +236,7 @@ fn rewrite_ipv4_l3(
                 )
             };
             if stored == 0 {
+                // SAFETY: The IPv4 ID delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let csum_ok = unsafe {
                     bpf_l3_csum_replace(
                         skb,
@@ -238,6 +248,7 @@ fn rewrite_ipv4_l3(
                 } == 0;
                 if csum_ok {
                     if let Some(stats) = STATS.get_ptr_mut(0) {
+                        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned ipid_zeroed counter.
                         unsafe { (*stats).ipid_zeroed += 1 };
                     }
                 }
@@ -251,6 +262,7 @@ fn rewrite_ipv4_l3(
             let new_tos = cur_tos & !0x03;
             let old_word_be = u16::from_ne_bytes([ver_ihl, cur_tos]);
             let new_word_be = u16::from_ne_bytes([ver_ihl, new_tos]);
+            // SAFETY: The live local supplies one TOS byte. The helper bounds-checks the TC skb write.
             let stored = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -261,6 +273,7 @@ fn rewrite_ipv4_l3(
                 )
             };
             if stored == 0 {
+                // SAFETY: The IPv4 TOS delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let _ = unsafe {
                     bpf_l3_csum_replace(
                         skb,
@@ -283,6 +296,7 @@ fn rewrite_ipv4_l3(
         if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
             let old_word_be = u16::from_ne_bytes([cur_ttl, proto]);
             let new_word_be = u16::from_ne_bytes([wire_ttl, proto]);
+            // SAFETY: The live local supplies one TTL byte. The helper bounds-checks the TC skb write.
             let stored = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -293,6 +307,7 @@ fn rewrite_ipv4_l3(
                 )
             };
             if stored == 0 {
+                // SAFETY: The IPv4 TTL delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let csum_ok = unsafe {
                     bpf_l3_csum_replace(
                         skb,
@@ -304,6 +319,7 @@ fn rewrite_ipv4_l3(
                 } == 0;
                 if csum_ok {
                     if let Some(stats) = STATS.get_ptr_mut(0) {
+                        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned ttl_rewritten counter.
                         unsafe { (*stats).ttl_rewritten += 1 };
                     }
                 }
@@ -338,6 +354,7 @@ fn handle_ipv6(
         let b1 = pkt_at(&sc.pkt, ETH_HDR_LEN + 1);
         if (b1 & 0x30) != 0 {
             let new_b1 = b1 & !0x30;
+            // SAFETY: The live local supplies one traffic-class byte. The helper bounds-checks the TC skb write.
             let _ = unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -357,6 +374,7 @@ fn handle_ipv6(
         };
         let cur_hop = pkt_at(&sc.pkt, ETH_HDR_LEN + 7);
         if cur_hop >= MIN_REWRITE_TTL && cur_hop != wire_ttl {
+            // SAFETY: The live local supplies one hop-limit byte. The helper bounds-checks the TC skb write.
             if unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -368,6 +386,7 @@ fn handle_ipv6(
             } == 0
             {
                 if let Some(stats) = STATS.get_ptr_mut(0) {
+                    // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned ttl_rewritten counter.
                     unsafe { (*stats).ttl_rewritten += 1 };
                 }
             }
@@ -429,6 +448,7 @@ fn handle_ipv6(
         ]);
         if dport == 443 {
             if let Some(stats) = STATS.get_ptr_mut(0) {
+                // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned quic_blocked counter.
                 unsafe { (*stats).quic_blocked += 1 };
             }
             return TC_ACT_SHOT;
@@ -473,6 +493,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         return None;
     }
     let ptr = data as *const u8;
+    // SAFETY: The 54-byte data_end check covers EtherType at 12..14, before any skb mutation.
     let eth_proto = unsafe { u16::from_be_bytes([*ptr.add(12), *ptr.add(13)]) };
     if eth_proto != ETH_P_IP {
         if eth_proto == ETH_P_IPV6 {
@@ -481,29 +502,44 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         return Some(TC_ACT_OK);
     }
 
+    // SAFETY: The 54-byte data_end check covers version/IHL at 14, before any skb mutation.
     let ver_ihl = unsafe { *ptr.add(ETH_HDR_LEN) };
     if ver_ihl != 0x45 {
         return None;
     }
 
     // Load all header scalars BEFORE any bpf_skb_store_bytes (which invalidates packet pointers)
+    // SAFETY: The 54-byte data_end check covers TOS at 15, before any skb mutation.
     let cur_tos = unsafe { *ptr.add(ETH_HDR_LEN + 1) };
+    // SAFETY: The 54-byte data_end check covers length at 16..18, before any skb mutation.
     let ip_tot_len = unsafe {
         u16::from_be_bytes([*ptr.add(ETH_HDR_LEN + 2), *ptr.add(ETH_HDR_LEN + 3)]) as usize
     };
     let old_id_be =
+        // SAFETY: The 54-byte data_end check covers ID at 18..20, before any skb mutation.
         unsafe { u16::from_ne_bytes([*ptr.add(ETH_HDR_LEN + 4), *ptr.add(ETH_HDR_LEN + 5)]) };
     let frag_flags =
+        // SAFETY: The 54-byte data_end check covers fragment field at 20..22, before any skb mutation.
         unsafe { u16::from_be_bytes([*ptr.add(ETH_HDR_LEN + 6), *ptr.add(ETH_HDR_LEN + 7)]) };
+    // SAFETY: The 54-byte data_end check covers TTL at 22, before any skb mutation.
     let cur_ttl = unsafe { *ptr.add(ETH_HDR_LEN + 8) };
+    // SAFETY: The 54-byte data_end check covers protocol at 23, before any skb mutation.
     let proto = unsafe { *ptr.add(ETH_HDR_LEN + 9) };
+    // SAFETY: The 54-byte data_end check covers destination byte 0 at 30, before any skb mutation.
     let dst0 = unsafe { *ptr.add(ETH_HDR_LEN + 16) };
+    // SAFETY: The 54-byte data_end check covers destination byte 1 at 31, before any skb mutation.
     let dst1 = unsafe { *ptr.add(ETH_HDR_LEN + 17) };
+    // SAFETY: The 54-byte data_end check covers destination byte 2 at 32, before any skb mutation.
     let dst2 = unsafe { *ptr.add(ETH_HDR_LEN + 18) };
+    // SAFETY: The 54-byte data_end check covers destination byte 3 at 33, before any skb mutation.
     let dst3 = unsafe { *ptr.add(ETH_HDR_LEN + 19) };
+    // SAFETY: The 54-byte data_end check covers port bytes at 36..38, before any skb mutation.
     let dport = unsafe { u16::from_be_bytes([*ptr.add(36), *ptr.add(37)]) };
+    // SAFETY: The 54-byte data_end check covers offset byte at 46, before any skb mutation.
     let doff_byte = unsafe { *ptr.add(46) };
+    // SAFETY: The 54-byte data_end check covers flags byte at 47, before any skb mutation.
     let tcp_flags = unsafe { *ptr.add(47) };
+    // SAFETY: The 54-byte data_end check covers window bytes at 48..50, before any skb mutation.
     let old_win_be = unsafe { u16::from_ne_bytes([*ptr.add(48), *ptr.add(49)]) };
 
     if (dst0 & 0xf0) == 0xe0 || (dst0 == 255 && dst1 == 255 && dst2 == 255 && dst3 == 255) {
@@ -516,6 +552,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
     let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
     if proto == IPPROTO_UDP && !is_non_initial_frag && pcfg.block_quic != 0 && dport == 443 {
         if let Some(stats) = STATS.get_ptr_mut(0) {
+            // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned quic_blocked counter.
             unsafe { (*stats).quic_blocked += 1 };
         }
         return Some(TC_ACT_SHOT);
@@ -534,6 +571,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
     // RFC 6864 IPID zeroing (DF=1, MF=0, off=0)
     if pcfg.ipid_zero != 0 && (frag_flags & 0x7fff) == 0x4000 && old_id_be != 0 {
         let new_id: u16 = 0;
+        // SAFETY: The live local supplies two IP ID bytes. The helper bounds-checks the TC skb write.
         let stored = unsafe {
             bpf_skb_store_bytes(
                 skb,
@@ -544,11 +582,13 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
             )
         };
         if stored == 0 {
+            // SAFETY: The IPv4 ID delta uses 16-bit words. The helper checks the checksum offset on the live skb.
             if unsafe {
                 bpf_l3_csum_replace(skb, (ETH_HDR_LEN + 10) as u32, old_id_be as u64, 0, 2)
             } == 0
             {
                 if let Some(stats) = STATS.get_ptr_mut(0) {
+                    // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned ipid_zeroed counter.
                     unsafe { (*stats).ipid_zeroed += 1 };
                 }
             }
@@ -558,6 +598,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         let new_tos = cur_tos & !0x03;
         let old_w = u16::from_ne_bytes([ver_ihl, cur_tos]);
         let new_w = u16::from_ne_bytes([ver_ihl, new_tos]);
+        // SAFETY: The live local supplies one TOS byte. The helper bounds-checks the TC skb write.
         if unsafe {
             bpf_skb_store_bytes(
                 skb,
@@ -568,6 +609,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
             )
         } == 0
         {
+            // SAFETY: The IPv4 TOS delta uses 16-bit words. The helper checks the checksum offset on the live skb.
             let _ = unsafe {
                 bpf_l3_csum_replace(skb, (ETH_HDR_LEN + 10) as u32, old_w as u64, new_w as u64, 2)
             };
@@ -582,6 +624,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
             let old_w = u16::from_ne_bytes([cur_ttl, proto]);
             let new_w = u16::from_ne_bytes([wire_ttl, proto]);
+            // SAFETY: The live local supplies one TTL byte. The helper bounds-checks the TC skb write.
             if unsafe {
                 bpf_skb_store_bytes(
                     skb,
@@ -592,6 +635,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
                 )
             } == 0
             {
+                // SAFETY: The IPv4 TTL delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 if unsafe {
                     bpf_l3_csum_replace(
                         skb,
@@ -603,6 +647,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
                 } == 0
                 {
                     if let Some(stats) = STATS.get_ptr_mut(0) {
+                        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned ttl_rewritten counter.
                         unsafe { (*stats).ttl_rewritten += 1 };
                     }
                 }
@@ -620,6 +665,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
     }
 
     if let Some(stats) = STATS.get_ptr_mut(0) {
+        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned packets_seen counter.
         unsafe { (*stats).packets_seen += 1 };
     }
 
@@ -628,14 +674,17 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
         if pcfg.tcp_init_window > 0 {
             let new_win_be = pcfg.tcp_init_window.to_be();
             if old_win_be != new_win_be {
+                // SAFETY: The live local supplies two window bytes. The helper bounds-checks the TC skb write.
                 if unsafe {
                     bpf_skb_store_bytes(skb, 48, &new_win_be as *const u16 as *const _, 2, 0)
                 } == 0
+                    // SAFETY: The TCP window delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                     && unsafe {
                         bpf_l4_csum_replace(skb, 50, old_win_be as u64, new_win_be as u64, 2)
                     } == 0
                 {
                     if let Some(stats) = STATS.get_ptr_mut(0) {
+                        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned tcp_win_rewritten counter.
                         unsafe { (*stats).tcp_win_rewritten += 1 };
                     }
                 }
@@ -645,10 +694,12 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
             let new_flags = tcp_flags & !0xc0;
             let old_w = u16::from_ne_bytes([doff_byte, tcp_flags]);
             let new_w = u16::from_ne_bytes([doff_byte, new_flags]);
+            // SAFETY: The live local supplies one flags byte. The helper bounds-checks the TC skb write.
             if unsafe {
                 bpf_skb_store_bytes(skb, 47, &new_flags as *const u8 as *const _, 1, 0)
             } == 0
             {
+                // SAFETY: The TCP flags delta uses 16-bit words. The helper checks the checksum offset on the live skb.
                 let _ = unsafe {
                     bpf_l4_csum_replace(skb, 50, old_w as u64, new_w as u64, 2)
                 };
@@ -659,6 +710,7 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
 
     // Empty TCP segment (pure ACK / window update, no FIN/RST, not a fragmented IPv4 packet): bypass NFQUEUE
     if (frag_flags & 0x2000) == 0 && ip_tot_len == 20 + tcp_doff && (tcp_flags & 0x05) == 0 {
+        // SAFETY: The TC context owns this live skb. Its mark is writable even after packet data moves.
         unsafe {
             let cur_mark = (*skb).mark;
             (*skb).mark = (cur_mark & !UARF_RESERVED_MARK_MASK) | EBPF_SKB_MARK_BYPASS_EMPTY;
@@ -669,11 +721,13 @@ fn try_direct_ipv4_fastpath(ctx: &TcContext, pcfg: &PacketConfig) -> Option<i32>
 
 #[inline(always)]
 fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
+    // SAFETY: The classifier receives a live __sk_buff with a readable mark field.
     let low_mark = unsafe { (*ctx.skb.skb).mark } & UARF_RESERVED_MARK_MASK;
     if low_mark == DESYNC_INJECT_SO_MARK || low_mark == DESYNC_REORDER_SO_MARK {
         return Ok(TC_ACT_OK);
     }
 
+    // SAFETY: Slot zero is a per-CPU PacketConfig containing only integers, copied before the next helper.
     let pcfg = PKT_CONFIG.get_ptr(0).map(|p| unsafe { *p }).unwrap_or_default();
     if let Some(act) = try_direct_ipv4_fastpath(ctx, &pcfg) {
         return Ok(act);
@@ -687,9 +741,11 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     let Some(sc_ptr) = SCRATCH.get_ptr_mut(0) else {
         return Ok(TC_ACT_OK);
     };
+    // SAFETY: This invocation uses one exclusive reference to its CPU-local scratch slot, never exported.
     let sc = unsafe { &mut *sc_ptr };
 
     let load_len: usize = if skb_len >= MAX_LOAD {
+        // SAFETY: The skb has at least MAX_LOAD bytes and the writable scratch array holds 256 bytes.
         let rc = unsafe {
             bpf_skb_load_bytes(
                 ctx.skb.skb as *const _,
@@ -707,6 +763,7 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         if bounded < (ETH_HDR_LEN + 28) as u32 {
             return Ok(TC_ACT_OK);
         }
+        // SAFETY: bounded is at most 127 and no larger than skb_len, within the writable 256-byte array.
         let rc = unsafe {
             bpf_skb_load_bytes(
                 ctx.skb.skb as *const _,
@@ -773,6 +830,7 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         ]);
         if dport == 443 {
             if let Some(stats) = STATS.get_ptr_mut(0) {
+                // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned quic_blocked counter.
                 unsafe { (*stats).quic_blocked += 1 };
             }
             return Ok(TC_ACT_SHOT);
@@ -802,6 +860,7 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     }
 
     if let Some(stats) = STATS.get_ptr_mut(0) {
+        // SAFETY: STATS slot zero was just resolved on this CPU and contains the aligned packets_seen counter.
         unsafe { (*stats).packets_seen += 1 };
     }
 
@@ -823,6 +882,7 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     // Empty TCP segment (pure ACK / window update, no FIN/RST, not a fragmented IPv4 packet): mark 0x2002e while
     // preserving upper policy-routing / QoS bits (0xfff0_0000) so nftables skips NFQUEUE.
     if (frag_flags & 0x2000) == 0 && ip_tot_len == ihl + tcp_doff && (tcp_flags & 0x05) == 0 {
+        // SAFETY: The live TC context exposes mark for direct read and write independently of packet storage.
         unsafe {
             let cur_mark = (*ctx.skb.skb).mark;
             (*ctx.skb.skb).mark =
@@ -837,8 +897,10 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         if payload_bytes > 1 {
             let fhash = hash_ipv4_flow(&sc.pkt, tcp_off);
             if let Some(p) = FLOW_DESYNC.get_ptr_mut(&fhash) {
+                // SAFETY: The successful lookup gives an aligned u32 value, used here before any map mutation.
                 let seen = unsafe { core::ptr::read_volatile(p) };
                 if seen < pcfg.desync_reorder_bytes {
+                    // SAFETY: No intervening helper invalidates the lookup pointer. Volatile is not inter-CPU synchronization.
                     unsafe {
                         core::ptr::write_volatile(p, seen.saturating_add(payload_bytes));
                     }

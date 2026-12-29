@@ -1,0 +1,193 @@
+use super::*;
+use std::cell::Cell;
+
+fn packet_message(len: usize, ipv6: bool, original_len: Option<u32>) -> Vec<u8> {
+    let mut pkt = vec![0x5a; len];
+    if ipv6 {
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        pkt[6] = 17;
+    } else {
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        pkt[9] = 17;
+    }
+    let mut msg = vec![0; RECEIVE_BUFFER_LEN];
+    let mut b = NlMsgBuilder::new(&mut msg, 0, 0, 1, 0, 10010);
+    assert!(b.put_u32_be(NFQA_PACKET_HDR, 123));
+    if let Some(cap_len) = original_len {
+        assert!(b.put_u32_be(NFQA_CAP_LEN, cap_len));
+    }
+    assert!(b.put_attr(NFQA_PAYLOAD, &pkt));
+    let msg_len = b.finish().len();
+    msg.truncate(msg_len);
+    msg
+}
+
+#[test]
+fn full_large_udp_copies_and_maximum_nla_payload_are_complete() {
+    for len in [16000, 16001, 16384, 60000, MAX_PACKET_COPY as usize] {
+        for ipv6 in [false, true] {
+            let msg = packet_message(len, ipv6, Some(len as u32));
+            let view = parse_nfq_packet(&msg[20..], 20).unwrap();
+            assert!(view.complete_payload(&msg), "len={len}, ipv6={ipv6}");
+            let (start, end) = view.payload_range.unwrap();
+            assert_eq!(end - start, len);
+            assert_eq!(msg[end - 1], 0x5a);
+            assert_eq!(
+                replacement_range(view.payload_range, len),
+                Some((start, end))
+            );
+        }
+    }
+}
+
+#[test]
+fn cap_len_and_declared_ip_lengths_detect_truncated_copies() {
+    for ipv6 in [false, true] {
+        let msg = packet_message(16000, ipv6, Some(60000));
+        let view = parse_nfq_packet(&msg[20..], 20).unwrap();
+        assert_eq!(view.original_len, Some(60000));
+        assert!(!view.complete_payload(&msg));
+
+        // Also guard missing CAP_LEN (e.g. older kernels), before the IP
+        // parser can clamp the declared length to the copied prefix.
+        let mut msg = packet_message(16000, ipv6, None);
+        let view = parse_nfq_packet(&msg[20..], 20).unwrap();
+        let (start, _) = view.payload_range.unwrap();
+        let field = if ipv6 { start + 4 } else { start + 2 };
+        msg[field..field + 2].copy_from_slice(&60000u16.to_be_bytes());
+        assert!(!view.complete_payload(&msg));
+
+        // Maximum legal IP sizes can exceed the NLA payload ceiling.
+        let msg = packet_message(
+            MAX_PACKET_COPY as usize,
+            ipv6,
+            Some(if ipv6 { 65575 } else { 65535 }),
+        );
+        assert!(!parse_nfq_packet(&msg[20..], 20)
+            .unwrap()
+            .complete_payload(&msg));
+    }
+}
+
+#[test]
+fn replacement_bounds_allow_shrinking_but_not_expansion_or_nla_overflow() {
+    assert_eq!(replacement_range(Some((100, 200)), 50), Some((100, 150)));
+    assert_eq!(replacement_range(Some((100, 200)), 101), None);
+    assert_eq!(replacement_range(None, 1), None);
+    assert_eq!(replacement_range(Some((200, 100)), 1), None);
+    assert_eq!(replacement_range(Some((0, 70000)), 65532), None);
+    let mut buf = vec![0; 70000];
+    let mut b = NlMsgBuilder::new(&mut buf, 0, 0, 1, 0, 0);
+    assert!(!b.put_attr(NFQA_PAYLOAD, &vec![0; 65532]));
+}
+
+#[test]
+fn retry_busy_succeeds_after_handover_and_is_bounded() {
+    let calls = Cell::new(0);
+    let pauses = Cell::new(0);
+    let result = retry_queue_busy(
+        || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 4 {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            } else {
+                Ok(42)
+            }
+        },
+        || {
+            pauses.set(pauses.get() + 1);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!((result, calls.get(), pauses.get()), (42, 4, 3));
+    calls.set(0);
+    pauses.set(0);
+    let err = retry_queue_busy::<()>(
+        || {
+            calls.set(calls.get() + 1);
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        },
+        || {
+            pauses.set(pauses.get() + 1);
+            true
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+    assert_eq!((calls.get(), pauses.get()), (41, 40));
+}
+
+#[test]
+fn retry_busy_never_retries_other_errors_and_obeys_shutdown() {
+    let err = retry_queue_busy::<()>(
+        || Err(io::Error::from_raw_os_error(libc::EPERM)),
+        || panic!("must not pause for EPERM"),
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    let err = retry_queue_busy::<()>(|| Err(io::Error::from_raw_os_error(libc::EBUSY)), || false)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn bind_permission_error_is_busy_only_with_kernel_owner_evidence() {
+    for listing in [None, Some(""), Some("10011 42 0 2 65531\n")] {
+        let err = normalize_bind_error(io::Error::from_raw_os_error(libc::EPERM), 10010, listing);
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+    let err = normalize_bind_error(
+        io::Error::from_raw_os_error(libc::EPERM),
+        10010,
+        Some("10010 42 0 2 65531\n"),
+    );
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+    let err = normalize_bind_error(
+        io::Error::from_raw_os_error(libc::EINVAL),
+        10010,
+        Some("10010 42 0 2 65531\n"),
+    );
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+}
+
+#[test]
+fn configuration_requires_a_matching_ack() {
+    let mut reply = [0; 20];
+    reply[0..4].copy_from_slice(&20u32.to_ne_bytes());
+    reply[8..12].copy_from_slice(&7u32.to_ne_bytes());
+    assert!(parse_ack(&reply, 7).is_err());
+    reply[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+    for end in 0..reply.len() {
+        assert!(parse_ack(&reply[..end], 7).is_err());
+    }
+    reply[0..4].copy_from_slice(&19u32.to_ne_bytes());
+    assert!(parse_ack(&reply, 7).is_err());
+    reply[0..4].copy_from_slice(&20u32.to_ne_bytes());
+    assert!(parse_ack(&reply, 6).is_err());
+    assert!(parse_ack(&reply, 7).is_ok());
+    reply[16..20].copy_from_slice(&(-libc::EBUSY).to_ne_bytes());
+    assert_eq!(
+        parse_ack(&reply, 7).unwrap_err().raw_os_error(),
+        Some(libc::EBUSY)
+    );
+    reply[16..20].copy_from_slice(&i32::MIN.to_ne_bytes());
+    assert_eq!(
+        parse_ack(&reply, 7).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn netlink_header_overwrites_previous_contents_and_uses_network_queue_order() {
+    let mut buf = [0xff; 32];
+    let msg = NlMsgBuilder::new(&mut buf, 0x1234, 1, 42, 2, 0x0102).finish();
+    assert_eq!(msg.len(), 20);
+    assert_eq!(msg[..4], 20u32.to_ne_bytes());
+    assert_eq!(msg[4..6], 0x1234u16.to_ne_bytes());
+    assert_eq!(msg[6..8], 1u16.to_ne_bytes());
+    assert_eq!(msg[8..12], 42u32.to_ne_bytes());
+    assert_eq!(msg[12..], [0, 0, 0, 0, 2, 0, 1, 2]);
+}

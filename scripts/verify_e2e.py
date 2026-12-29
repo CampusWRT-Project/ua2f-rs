@@ -8,16 +8,21 @@ import sys
 import time
 
 
-def run_ns(ns, cmd, check=True, timeout=30):
+def run_ns(
+    ns: str, cmd: list[str], check: bool = True, timeout: int = 30
+) -> subprocess.CompletedProcess[str]:
+    """Runs a command inside the specified lab namespace."""
     full = ["ip", "netns", "exec", ns] + cmd
     return subprocess.run(full, capture_output=True, text=True, check=check, timeout=timeout)
 
 
-def get_conntrack():
+def get_conntrack() -> str:
+    """Reads the router connection table."""
     return run_ns("ns_router", ["conntrack", "-L"], check=False).stdout
 
 
-def get_nft_ruleset():
+def get_nft_ruleset() -> str:
+    """Reads the active router ruleset."""
     return run_ns("ns_router", ["nft", "list", "ruleset"], check=False).stdout
 
 
@@ -52,7 +57,12 @@ def tc01_single_http():
         text=True,
         check=False,
     )
-    bad_cksum = [line for line in chk.stdout.splitlines() if "bad cksum" in line.lower() or "incorrect" in line.lower()]
+    chk.check_returncode()
+    assert chk.stdout.strip(), "TC-01 failed: tcpdump captured no packets"
+    bad_cksum = [
+        line for line in chk.stdout.splitlines()
+        if "bad cksum" in line.lower() or "incorrect" in line.lower()
+    ]
     assert not bad_cksum, f"TC-01 failed: bad TCP checksums detected:\n" + "\n".join(bad_cksum[:5])
     print(f"  [PASS] Received {out!r}, 0 bad TCP checksums.")
 
@@ -60,7 +70,8 @@ def tc01_single_http():
 def tc02_keepalive():
     print("=== TC-02: HTTP Keep-Alive 10 consecutive requests (mark=44, no [OFFLOAD]) ===")
     client_code = r"""
-import socket, time
+import socket
+import time
 s = socket.create_connection(("10.10.2.2", 8080), timeout=10)
 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 for i in range(10):
@@ -107,7 +118,8 @@ print("ALL_10_OK")
 def tc03_split_tcp_segments():
     print("=== TC-03: Split User-Agent across multiple TCP segments ===")
     client_code = r"""
-import socket, time
+import socket
+import time
 s = socket.create_connection(("10.10.2.2", 8080), timeout=10)
 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 s.sendall(b"GET /split HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Ag")
@@ -209,7 +221,8 @@ def tc05_connection_close_offload():
     print(f"  [PASS] Header verified ({exp_hdr}); conntrack: {seen_offload}")
 
 
-def check_rss(pid):
+def check_rss(pid: int) -> int:
+    """Checks the live RSS against the router memory budget."""
     with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
         for line in f:
             if line.startswith("VmRSS:"):
@@ -217,10 +230,11 @@ def check_rss(pid):
                 print(f"=== Memory Baseline: uarf-core VmRSS = {kb} kB ({kb / 1024:.2f} MiB) ===")
                 assert kb <= 3072, f"VmRSS {kb} kB exceeds 3 MiB budget!"
                 return kb
-    return 0
+    raise AssertionError("missing VmRSS measurement")
 
 
-def main():
+def main() -> None:
+    """Runs all five network cases and the optional memory check."""
     uarf_pid = int(sys.argv[1]) if len(sys.argv) > 1 else None
     tc01_single_http()
     tc02_keepalive()

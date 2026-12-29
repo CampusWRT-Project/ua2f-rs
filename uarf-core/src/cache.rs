@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::tcp_stream::TcpStream;
@@ -24,7 +24,20 @@ pub struct SessionEntry {
 /// - Instant O(1) memory reclamation from the `NFNLGRP_CONNTRACK_DESTROY` listener thread.
 /// - Periodic 30s idle TTL sweep + per-shard capacity cap as a fallback.
 pub struct SessionTable {
-    shards: Vec<Mutex<HashMap<u32, SessionEntry>>>,
+    shards: Vec<Shard>,
+}
+
+type Shard = Mutex<HashMap<u32, SessionEntry>>;
+
+fn lock_shard(shard: &Shard) -> MutexGuard<'_, HashMap<u32, SessionEntry>> {
+    shard.lock().unwrap_or_else(|poisoned| {
+        // A worker may have unwound halfway through advancing a stream.
+        // Discard inconsistent parser state before allowing the next access.
+        let mut map = poisoned.into_inner();
+        map.clear();
+        shard.clear_poison();
+        map
+    })
 }
 
 impl SessionTable {
@@ -45,13 +58,9 @@ impl SessionTable {
     where
         F: FnOnce(&mut TcpStream) -> R,
     {
-        let mut map = self.shards[Self::shard_idx(conn_id)].lock().unwrap();
+        let mut map = lock_shard(&self.shards[Self::shard_idx(conn_id)]);
         if !map.contains_key(&conn_id) && map.len() >= MAX_SHARD_SESSIONS {
-            if let Some(evict_id) = map
-                .iter()
-                .min_by_key(|(_, e)| e.last_seen)
-                .map(|(&k, _)| k)
-            {
+            if let Some(evict_id) = map.iter().min_by_key(|(_, e)| e.last_seen).map(|(&k, _)| k) {
                 map.remove(&evict_id);
             }
         }
@@ -64,14 +73,14 @@ impl SessionTable {
     }
 
     pub fn remove(&self, conn_id: u32) -> bool {
-        let mut map = self.shards[Self::shard_idx(conn_id)].lock().unwrap();
+        let mut map = lock_shard(&self.shards[Self::shard_idx(conn_id)]);
         map.remove(&conn_id).is_some()
     }
 
     pub fn sweep_expired(&self, now: Instant) -> usize {
         let mut removed = 0usize;
         for shard in &self.shards {
-            let mut map = shard.lock().unwrap();
+            let mut map = lock_shard(shard);
             let before = map.len();
             map.retain(|_, v| now.saturating_duration_since(v.last_seen) < SESSION_IDLE_TTL);
             removed += before - map.len();
@@ -84,6 +93,24 @@ impl SessionTable {
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+        self.shards.iter().map(|s| lock_shard(s).len()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_shard_is_repaired_before_reuse() {
+        let shard = Shard::default();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = shard.lock().unwrap();
+            panic!("simulate an unwinding session update");
+        });
+        assert!(result.is_err());
+        assert!(shard.is_poisoned());
+        assert!(lock_shard(&shard).is_empty());
+        assert!(!shard.is_poisoned());
     }
 }

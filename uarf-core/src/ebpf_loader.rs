@@ -31,6 +31,7 @@ impl EbpfFastPath {
         drop(loader);
         drop(bytes);
         #[cfg(target_env = "gnu")]
+        // SAFETY: glibc accepts a zero retention size and manages its own allocator locks.
         unsafe {
             libc::malloc_trim(0);
         }
@@ -73,8 +74,12 @@ impl EbpfFastPath {
                 .map_err(|e| format!("PKT_CONFIG map set failed: {e}"))?;
         }
 
-        // Ensure clsact qdisc exists on target interface (ignore EEXIST).
-        let _ = tc::qdisc_add_clsact(iface);
+        // TCX can still attach without clsact. Preserve the diagnostic for older kernels.
+        if let Err(err) = tc::qdisc_add_clsact(iface) {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                eprintln!("[uarf-core] cannot create clsact on {iface}: {err}");
+            }
+        }
 
         let attach_type = match direction {
             "egress" => TcAttachType::Egress,

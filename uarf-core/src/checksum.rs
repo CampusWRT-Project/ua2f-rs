@@ -122,11 +122,8 @@ pub fn compute_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp_seg: &[u8]) -> 
 
 pub fn compute_tcp_checksum_ipv6(src: &[u8; 16], dst: &[u8; 16], tcp_seg: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    for pair in src.chunks_exact(2) {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
-    }
-    for pair in dst.chunks_exact(2) {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    for &pair in src.as_chunks::<2>().0.iter().chain(dst.as_chunks::<2>().0) {
+        sum += u16::from_be_bytes(pair) as u32;
     }
     sum += (tcp_seg.len() as u32) >> 16;
     sum += (tcp_seg.len() as u32) & 0xffff;

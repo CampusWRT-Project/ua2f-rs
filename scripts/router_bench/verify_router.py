@@ -2,18 +2,29 @@
 """Targeted hardware regressions. Only creates named test resources; restores UCI."""
 import argparse
 import json
+import re
 import socket
 import subprocess
 import time
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
-def core_has_ebpf(command):
+
+def validate_job_dir(path: str, prefix: str) -> str:
+    """Checks the exact mktemp namespace before using it in remote commands."""
+    if not re.fullmatch(rf"/tmp/{re.escape(prefix)}\.[a-zA-Z0-9]{{6}}", path):
+        raise ValueError("invalid remote test directory")
+    return path
+
+
+def core_has_ebpf(command: Sequence[str]) -> bool:
     """Match options, not an option-looking value of -f/--ebpf-iface/etc."""
     value_options = {
         '-q', '--queue-start', '-n', '--queues', '-f', '--ua', '--maxlen',
         '--ebpf-iface', '--ebpf-dir', '--ttl', '--tcp-win',
         '--desync-reorder-bytes', '--desync-reorder-packets',
-        '--desync-inject-ttl', '--desync-ports',
+        '--desync-inject-ttl', '--desync-ports', '--preserve-mark-mask',
+        '--stats-file', '--stats-interval',
     }
     i = 1
     while i < len(command):
@@ -22,7 +33,8 @@ def core_has_ebpf(command):
         i += 2 if command[i] in value_options else 1
     return False
 
-def read_queue_config(remote):
+
+def read_queue_config(remote: Callable[[str], str]) -> tuple[int, int]:
     """Absent options use defaults; explicitly empty/invalid options are errors."""
     values = []
     for option, default in [('queues', 4), ('queue_start', 10010)]:
@@ -31,12 +43,22 @@ def read_queue_config(remote):
             raise AssertionError(f'invalid UCI {option}: {raw!r}')
         values.append(int(raw))
     queues, queue_start = values
-    queues = max(1, queues)
+    if not 1 <= queues <= 16:
+        raise AssertionError("invalid UCI worker count")
     if queue_start > 65535 or queue_start + queues - 1 > 65535:
         raise AssertionError('invalid UCI NFQUEUE range')
     return queues, queue_start
 
-def wait_core_ready(remote, old_pids, ebpf, queues, queue_start, attempts=60, delay=.5):
+
+def wait_core_ready(
+    remote: Callable[[str], str],
+    old_pids: Collection[str],
+    ebpf: int,
+    queues: int,
+    queue_start: int,
+    attempts: int = 60,
+    delay: float = 0.5,
+) -> str:
     """Old queues and a transiently absent PID are not proof of a new start."""
     expected = set(range(queue_start, queue_start + queues))
     for _ in range(attempts):
@@ -46,12 +68,18 @@ def wait_core_ready(remote, old_pids, ebpf, queues, queue_start, attempts=60, de
             command = remote(f'cat /proc/{pid}/cmdline 2>/dev/null || true').split('\0')
             queue_rows = remote('cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true')
             bound = {int(row.split()[0]) for row in queue_rows.splitlines() if row.split()}
-            if command[0] and core_has_ebpf(command) == bool(ebpf) and expected <= bound:
+            if (
+                Path(command[0]).name == "uarf-core"
+                and core_has_ebpf(command) == bool(ebpf)
+                and expected <= bound
+            ):
                 return pid
         time.sleep(delay)
     raise AssertionError('new NFQUEUE generation not ready')
 
-def main():
+
+def main() -> None:
+    """Runs isolated hardware checks and restores state before writing results."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--router', default='root@192.168.23.1')
     parser.add_argument('--host', default='192.168.23.1')
@@ -67,9 +95,9 @@ def main():
         if check and p.returncode:
             raise RuntimeError(f'{command}\n{p.stdout}\n{p.stderr}')
         return p.stdout.strip()
-    job = remote('mktemp -d /tmp/uarf-hwcheck.XXXXXX')
-    if not job.startswith('/tmp/uarf-hwcheck.'):
-        raise RuntimeError('invalid test directory')
+    job = validate_job_dir(
+        remote("mktemp -d /tmp/uarf-hwcheck.XXXXXX"), "uarf-hwcheck"
+    )
     remote(f'cp /etc/config/uarf {job}/config')
     subprocess.run(['scp', args.server, f'{args.router}:{job}/server'], check=True)
     setup = False
@@ -239,17 +267,25 @@ EOF''')
             record(prefix+'gap-drop-reordered-retry', reorder)
         remote('nft -a list chain inet fw4 forward; nft list table inet uarf')
     finally:
-        Path(args.output).write_text(json.dumps({'results':results,'attachments':attachments,'router_backup':job}, indent=2))
-        try:
-            remote(f'cp {job}/config /etc/config/uarf && /etc/init.d/uarf restart')
-        finally:
-            if setup:
+        if setup:
+            try:
+                remote(f'cp {job}/config /etc/config/uarf && /etc/init.d/uarf restart')
+            finally:
                 remote(f'''nft delete table inet uarf_order 2>/dev/null || true
 nft delete table inet uarf_check 2>/dev/null || true
 if [ -f {job}/server.pid ]; then kill $(cat {job}/server.pid) 2>/dev/null || true; fi
 ip netns del uarf-check 2>/dev/null || true
 ip link del veth-uarf 2>/dev/null || true
 for h in $(nft -a list chain inet fw4 forward | awk '/uarf-hwcheck/ {{print $NF}}'); do nft delete rule inet fw4 forward handle "$h"; done''')
+        report = {
+            "results": results,
+            "attachments": attachments,
+            "router_backup": job,
+        }
+        Path(args.output).write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+
 
 if __name__ == '__main__':
     main()

@@ -2,10 +2,38 @@
 """No router access: exercise the readiness probe with deterministic replies."""
 import unittest
 
-from verify_router import read_queue_config, wait_core_ready
+from verify_router import (
+    core_has_ebpf,
+    read_queue_config,
+    validate_job_dir,
+    wait_core_ready,
+)
 
 
 class ReadinessTests(unittest.TestCase):
+    """Checks configuration and remote replies without making SSH calls."""
+
+    def test_job_directory_requires_exact_mktemp_name(self) -> None:
+        path = "/tmp/uarf-suite.Abcd12"
+        self.assertEqual(validate_job_dir(path, "uarf-suite"), path)
+        for bad in [path + "/child", path + " ", path + "\n", path[:-1]]:
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                validate_job_dir(bad, "uarf-suite")
+
+    def test_option_values_do_not_enable_ebpf(self) -> None:
+        for option in ["--stats-file", "--stats-interval", "--preserve-mark-mask"]:
+            self.assertFalse(core_has_ebpf(["uarf-core", option, "--ebpf", "x"]))
+
+    def test_worker_count_agrees_with_luci(self) -> None:
+        for count in ["0", "17", "65536"]:
+            with self.subTest(count=count), self.assertRaises(AssertionError):
+                read_queue_config(lambda cmd: count if ".queues " in cmd else "0")
+
+    def test_unrelated_command_is_not_ready(self) -> None:
+        replies = iter(["43", "/bin/other", "10010 43"])
+        with self.assertRaises(AssertionError):
+            wait_core_ready(lambda _: next(replies), [], 0, 1, 10010, 1, 0)
+
     def test_waits_past_old_pid_absent_pid_and_partial_new_queues(self):
         pids = iter(['42', '', '43', '43'])
         queues = iter(['10010 43', '10010 43\n10011 43'])

@@ -23,6 +23,7 @@ pub struct TcpStream {
     history: VecDeque<RewriteRecord>,
     history_bytes: usize,
     syn_seq: Option<u32>,
+    next_seq: Option<u32>,
     verdict: FlowVerdict,
     /// Out-of-order TCP ranges already accepted strictly inside a `Content-Length` body.
     oob_body_ranges: SmallVec<[(u32, u32); MAX_OOB_BODY_RANGES]>,
@@ -48,6 +49,7 @@ impl TcpStream {
             history: VecDeque::new(),
             history_bytes: 0,
             syn_seq: None,
+            next_seq: None,
             verdict: FlowVerdict::NeedMore,
             oob_body_ranges: SmallVec::new(),
         }
@@ -75,7 +77,7 @@ impl TcpStream {
     }
 
     fn drain_contiguous_oob_body(&mut self) {
-        while let Some(expected) = self.dfa.next_seq {
+        while let Some(expected) = self.next_seq {
             let mut progressed = false;
             let mut idx = 0;
             while idx < self.oob_body_ranges.len() {
@@ -86,7 +88,7 @@ impl TcpStream {
                     if advance > 0 {
                         let adv = advance as u32;
                         self.dfa.advance_fixed_body(adv as u64);
-                        self.dfa.next_seq = Some(expected.wrapping_add(adv));
+                        self.next_seq = Some(expected.wrapping_add(adv));
                         progressed = true;
                         break;
                     }
@@ -103,20 +105,25 @@ impl TcpStream {
         }
     }
 
-    pub fn observe_syn(&mut self, seq: u32, payload_len: usize) {
+    /// Signed TCP serial distance from the first byte not yet consumed.
+    pub fn sequence_offset(&self, seq: u32) -> Option<i32> {
+        self.next_seq
+            .map(|expected| seq.wrapping_sub(expected) as i32)
+    }
+
+    pub fn observe_syn(&mut self, seq: u32) {
         if self.syn_seq == Some(seq) {
             return;
         }
         // Ignore mid-stream SYNs once payload has already been seen on this conntrack flow
         // (avoids spoofed/late SYN resetting DFA state mid-request).
-        if self.dfa.next_seq.is_some() && !self.history.is_empty() {
+        if self.next_seq.is_some() && !self.history.is_empty() {
             return;
         }
         *self = Self::new();
         self.syn_seq = Some(seq);
         // RFC 7413 TFO SYNs carry payload starting at seq+1; keep next_seq at seq+1 either way.
-        let _ = payload_len;
-        self.dfa.next_seq = Some(seq.wrapping_add(1));
+        self.next_seq = Some(seq.wrapping_add(1));
     }
 
     /// `None` means the packet must be dropped; no parser state was advanced.
@@ -128,8 +135,7 @@ impl TcpStream {
         spans: &mut SmallVec<[UaSpan; 8]>,
     ) -> Option<FlowVerdict> {
         spans.clear();
-        let expected = self.dfa.next_seq.unwrap_or(seq);
-        let diff = seq.wrapping_sub(expected) as i32;
+        let diff = self.sequence_offset(seq).unwrap_or(0);
         if diff > 0 {
             // Allow out-of-order segments strictly inside a known fixed-length HTTP body
             // (zero chance of containing headers) so Wi-Fi reordering does not stall POST uploads.
@@ -182,21 +188,24 @@ impl TcpStream {
         let mut fresh = SmallVec::<[UaSpan; 8]>::new();
         self.verdict = self.dfa.feed(&payload[old_len..], &mut fresh);
         let len = payload.len() - old_len;
+        spans.extend(fresh.iter().map(|span| UaSpan {
+            offset: span.offset + old_len,
+            ..*span
+        }));
         self.history.push_back(RewriteRecord {
             seq: new_seq,
             len,
-            spans: fresh.clone(),
+            spans: fresh,
         });
         self.history_bytes += len;
         while self.history.len() > HISTORY_PACKETS || self.history_bytes > HISTORY_BYTES {
-            let old = self.history.pop_front().unwrap();
+            let Some(old) = self.history.pop_front() else {
+                self.history_bytes = 0;
+                break;
+            };
             self.history_bytes -= old.len;
         }
-        for mut span in fresh {
-            span.offset += old_len;
-            spans.push(span);
-        }
-        self.dfa.next_seq = Some(seq.wrapping_add(payload.len() as u32));
+        self.next_seq = Some(seq.wrapping_add(payload.len() as u32));
         if !self.oob_body_ranges.is_empty() {
             self.drain_contiguous_oob_body();
         }
@@ -208,6 +217,18 @@ impl TcpStream {
 mod tests {
     use super::*;
     use crate::http_dfa::fill_ua_replacement;
+
+    #[test]
+    fn syn_and_payload_wrap_the_sequence_space() {
+        let mut stream = TcpStream::new();
+        stream.observe_syn(u32::MAX);
+        assert_eq!(stream.sequence_offset(0), Some(0));
+        let mut spans = SmallVec::new();
+        assert!(stream.feed_segment(0, b"GET ", &mut spans).is_some());
+        stream.observe_syn(u32::MAX);
+        assert_eq!(stream.sequence_offset(4), Some(0));
+        assert_eq!(stream.sequence_offset(u32::MAX), Some(-5));
+    }
 
     fn rewrite(stream: &mut TcpStream, seq: u32, input: &[u8]) -> Option<Vec<u8>> {
         let mut spans = SmallVec::new();
@@ -248,7 +269,7 @@ mod tests {
     #[test]
     fn gap_is_dropped_without_advancing_and_retry_succeeds() {
         let mut stream = TcpStream::new();
-        stream.observe_syn(99, 0);
+        stream.observe_syn(99);
         let first = b"GET / HTTP/1.1\r\nUser-Ag";
         let second = b"ent: ";
         let third = b"SecretUA/1.0\r\n\r\n";
@@ -303,7 +324,7 @@ mod tests {
     #[test]
     fn out_of_order_fixed_body_passes_and_rewrites_next_keepalive_request() {
         let mut stream = TcpStream::new();
-        stream.observe_syn(99, 0);
+        stream.observe_syn(99);
         let hdr = b"POST /up HTTP/1.1\r\nContent-Length: 10\r\nUser-Agent: Secret1\r\n\r\n";
         let body1 = b"01234";
         let body2 = b"56789";

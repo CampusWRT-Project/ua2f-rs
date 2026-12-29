@@ -1,0 +1,11 @@
+# Scripts execute on Linux even when packaged from a Windows checkout.
+*.sh text eol=lf
+*.py text eol=lf
+*.nft text eol=lf
+openwrt/uarf/files/uarf.init text eol=lf
+openwrt/uarf/files/*.hotplug text eol=lf
+openwrt/uarf/files/uarf.config text eol=lf
+openwrt/uarf/files/uarf-ebpf binary
+*.po text eol=lf
+*.pot text eol=lf
+*.js text eol=lf

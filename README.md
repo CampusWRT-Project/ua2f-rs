@@ -8,11 +8,19 @@
 
 ## Build & Test
 
-```bash
-# Run workspace unit & regression tests
-cargo test --workspace
+Run the daemon tests on Linux or in WSL with a Linux Rust toolchain.
+The daemon uses Linux netlink and Unix file descriptors even with eBPF disabled.
+The init and package checks use local fixtures and require no live router.
 
-# Build the Aya eBPF ELF (requires nightly Rust + bpf-linker)
+```bash
+cargo test --workspace
+cargo test -p uarf-core --no-default-features
+sh scripts/test_openwrt_init.sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/router_bench/test_verify_readiness.py
+bash scripts/test_package_release.sh
+node --test scripts/test_luci.js
+
+# Build the Aya eBPF ELF (requires nightly-2025-12-01, rust-src and bpf-linker)
 cargo run -p xtask -- build-ebpf --release
 
 # Build the userspace NFQUEUE / eBPF loader daemon

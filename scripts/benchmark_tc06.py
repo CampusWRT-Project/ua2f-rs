@@ -7,17 +7,16 @@ import http.server
 import os
 import socket
 import socketserver
-import subprocess
 import sys
 import time
-import urllib.parse
 
 
 PAYLOAD_1K = b"X" * 1024
 PAYLOAD_64K = b"Y" * 65536
 
 
-def run_server(port):
+def run_server(port: int) -> None:
+    """Serves fixed-size responses in the test network namespace."""
     class BenchTCPServer(socketserver.ThreadingTCPServer):
         allow_reuse_address = True
         daemon_threads = True
@@ -48,7 +47,10 @@ def run_server(port):
         srv.serve_forever()
 
 
-def worker_bench(host, port, path, requests_per_worker):
+def worker_bench(
+    host: str, port: int, path: str, requests_per_worker: int
+) -> tuple[int, int]:
+    """Measures one connection, rejecting truncated responses."""
     ua = "Mozilla/5.0 (X11; Linux x86_64) BenchClient/2.0"
     req = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nConnection: keep-alive\r\n\r\n".encode()
     s = socket.create_connection((host, port), timeout=10)
@@ -62,19 +64,21 @@ def worker_bench(host, port, path, requests_per_worker):
             while b"\r\n\r\n" not in buf:
                 chunk = s.recv(65536)
                 if not chunk:
-                    return ok, total_bytes
+                    raise ConnectionError("incomplete benchmark response")
                 buf += chunk
             hdr, rest = buf.split(b"\r\n\r\n", 1)
             if not hdr.startswith(b"HTTP/1.1 200"):
                 raise RuntimeError(f"UA rewrite failure! Response: {hdr[:64]!r}")
-            cl = 0
+            cl = None
             for line in hdr.split(b"\r\n"):
                 if line.lower().startswith(b"content-length:"):
                     cl = int(line.split(b":", 1)[1].strip())
+            if cl is None or cl < 0:
+                raise ValueError("invalid benchmark Content-Length")
             while len(rest) < cl:
                 chunk = s.recv(65536)
                 if not chunk:
-                    return ok, total_bytes
+                    raise ConnectionError("incomplete benchmark response")
                 rest += chunk
             buf = rest[cl:]
             ok += 1
@@ -84,7 +88,10 @@ def worker_bench(host, port, path, requests_per_worker):
     return ok, total_bytes
 
 
-def run_client(host, port, path, concurrency, reqs_per_conn):
+def run_client(
+    host: str, port: int, path: str, concurrency: int, reqs_per_conn: int
+) -> None:
+    """Aggregates completed requests from all workers."""
     t0 = time.perf_counter()
     total_ok = 0
     total_bytes = 0
@@ -100,7 +107,8 @@ def run_client(host, port, path, concurrency, reqs_per_conn):
     print(f"path={path} conc={concurrency} reqs={total_ok} elapsed={dt:.3f}s rps={rps:.1f} req/s bw={mbps:.1f} Mbps")
 
 
-def read_proc_metrics(pid):
+def read_proc_metrics(pid: int) -> tuple[int, float]:
+    """Returns resident KiB and CPU seconds for a Linux process."""
     rss_kb = 0
     with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
         for line in f:
@@ -108,15 +116,17 @@ def read_proc_metrics(pid):
                 rss_kb = int(line.split()[1])
                 break
     with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
-        parts = f.read().split()
-        utime = int(parts[13])
-        stime = int(parts[14])
+        # The parenthesized comm field can contain spaces and closing parentheses.
+        parts = f.read().rsplit(")", 1)[1].split()
+        utime = int(parts[11])
+        stime = int(parts[12])
     clk = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
     cpu_sec = (utime + stime) / clk
     return rss_kb, cpu_sec
 
 
-def main():
+def main() -> None:
+    """Runs the named benchmark role."""
     mode = sys.argv[1]
     if mode == "server":
         run_server(int(sys.argv[2]))

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/home/neon/uarf"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly ROOT
 EBPF_OBJ="$ROOT/uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf"
 BIN="$ROOT/target/release/uarf-core"
 SRV_PID=""

@@ -2,11 +2,23 @@ use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+#[derive(Clone, Copy, PartialEq)]
+enum Profile {
+    Debug,
+    Release,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ebpf {
+    Enabled,
+    Disabled,
+}
+
+fn workspace_root() -> Result<PathBuf, String> {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("xtask must live in workspace root")
-        .to_path_buf()
+        .map(std::path::Path::to_owned)
+        .ok_or_else(|| "xtask has no workspace parent".into())
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
@@ -19,8 +31,8 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
-fn build_ebpf(release: bool) -> Result<(), String> {
-    let root = workspace_root();
+fn build_ebpf(profile: Profile) -> Result<(), String> {
+    let root = workspace_root()?;
     let ebpf_dir = root.join("uarf-ebpf");
     if !ebpf_dir.join("Cargo.toml").exists() {
         return Err("uarf-ebpf/Cargo.toml not found".to_string());
@@ -34,11 +46,11 @@ fn build_ebpf(release: bool) -> Result<(), String> {
         "-Z",
         "build-std=core",
     ]);
-    if release {
+    if profile == Profile::Release {
         cmd.arg("--release");
     }
     run(&mut cmd)?;
-    if release {
+    if profile == Profile::Release {
         let built = ebpf_dir.join("target/bpfel-unknown-none/release/uarf-ebpf");
         let openwrt_ebpf_dir = root.join("openwrt/uarf/files");
         if built.exists() && openwrt_ebpf_dir.exists() {
@@ -50,18 +62,15 @@ fn build_ebpf(release: bool) -> Result<(), String> {
 }
 
 fn target_supports_ebpf(target: Option<&str>) -> bool {
-    match target {
-        Some(t) if t.starts_with("mips") => false,
-        _ => true,
-    }
+    !matches!(target, Some(t) if t.starts_with("mips"))
 }
 
 fn target_needs_build_std(target: Option<&str>) -> bool {
     matches!(target, Some(t) if t.starts_with("mips"))
 }
 
-fn build_core(release: bool, target: Option<&str>, no_ebpf: bool) -> Result<(), String> {
-    let root = workspace_root();
+fn build_core(profile: Profile, target: Option<&str>, ebpf: Ebpf) -> Result<(), String> {
+    let root = workspace_root()?;
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&root);
 
@@ -72,10 +81,10 @@ fn build_core(release: bool, target: Option<&str>, no_ebpf: bool) -> Result<(), 
     }
 
     cmd.args(["build", "-p", "uarf-core"]);
-    if release {
+    if profile == Profile::Release {
         cmd.arg("--release");
     }
-    if no_ebpf || !target_supports_ebpf(target) {
+    if ebpf == Ebpf::Disabled {
         cmd.arg("--no-default-features");
     }
     if let Some(t) = target {
@@ -90,21 +99,30 @@ fn build_core(release: bool, target: Option<&str>, no_ebpf: bool) -> Result<(), 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let sub = args.first().map(String::as_str).unwrap_or("build");
-    let release = args.iter().any(|a| a == "--release");
+    let profile = if args.iter().any(|a| a == "--release") {
+        Profile::Release
+    } else {
+        Profile::Debug
+    };
     let no_ebpf = args.iter().any(|a| a == "--no-ebpf");
     let target = args
         .windows(2)
         .find(|w| w[0] == "--target")
         .map(|w| w[1].as_str());
 
+    let ebpf = if no_ebpf || !target_supports_ebpf(target) {
+        Ebpf::Disabled
+    } else {
+        Ebpf::Enabled
+    };
     let res = match sub {
-        "build-ebpf" => build_ebpf(release),
-        "build-core" => build_core(release, target, no_ebpf),
+        "build-ebpf" => build_ebpf(profile),
+        "build-core" => build_core(profile, target, ebpf),
         "build" => {
-            if no_ebpf || !target_supports_ebpf(target) {
-                build_core(release, target, true)
+            if ebpf == Ebpf::Disabled {
+                build_core(profile, target, ebpf)
             } else {
-                build_ebpf(release).and_then(|_| build_core(release, target, false))
+                build_ebpf(profile).and_then(|_| build_core(profile, target, ebpf))
             }
         }
         _ => {

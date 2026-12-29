@@ -65,4 +65,29 @@ bash "$ROOT/scripts/verify_package_release.sh" \
   --no-ebpf \
   --dist-dir "$TMP_DIR/dist-mipsel"
 
+for version in invalid 1/bad $'1\nbad'; do
+  if bash "$ROOT/scripts/package_release.sh" --version "$version" \
+      --target x86_64-unknown-linux-musl --bin "$FAKE_BIN" \
+      --out-dir "$TMP_DIR/bad" --no-ebpf 2>"$TMP_DIR/error"; then
+    echo "FAIL: invalid package version accepted" >&2
+    exit 1
+  fi
+  grep -Fq "invalid package version or target" "$TMP_DIR/error"
+done
+if bash "$ROOT/scripts/verify_package_release.sh" --version 1 \
+    --target x86_64-unknown-linux-musl/extra --dist-dir "$TMP_DIR" \
+    2>"$TMP_DIR/error"; then
+  echo "FAIL: invalid package target accepted" >&2
+  exit 1
+fi
+grep -Fq "invalid package version or target" "$TMP_DIR/error"
+
+if bash "$ROOT/scripts/package_apk.sh" --version 1/bad \
+    --bin "$FAKE_BIN" --ebpf "$FAKE_EBPF" --out-dir "$TMP_DIR" \
+    2>"$TMP_DIR/error"; then
+  echo "FAIL: invalid APK version accepted" >&2
+  exit 1
+fi
+grep -Fq "invalid APK version or architecture" "$TMP_DIR/error"
+
 echo "[test_package_release] all packaging assertions passed"

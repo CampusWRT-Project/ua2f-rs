@@ -10,16 +10,14 @@ use uarf_common::{PacketConfig, DESYNC_MAX_PORTS};
 use crate::checksum::{
     compute_ipv4_header_checksum, compute_tcp_checksum_ipv4, compute_tcp_checksum_ipv6,
 };
-use crate::http_dfa::{
-    fill_ua_replacement, scan_stateless, FlowVerdict, HttpStreamDfa, UaSpan,
-};
+use crate::http_dfa::{fill_ua_replacement, scan_stateless, FlowVerdict, HttpStreamDfa, UaSpan};
 use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
     choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
 use crate::netlink::NfqSocket;
-use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port};
-use crate::{parse_desync_ports, resolve_verdict_after_reorder};
+use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, IpFamily};
+use crate::{config::parse_desync_ports, resolve_verdict_after_reorder, ReorderStatus};
 
 const SRC_V4: [u8; 4] = [192, 168, 1, 10];
 const DST_V4: [u8; 4] = [93, 184, 216, 34];
@@ -28,6 +26,10 @@ const SERVER_V6: [u8; 16] = [
 ];
 const CLIENT_V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Packet fixtures specify independent TCP header fields and payload bytes"
+)]
 fn tcp_segment(
     src_port: u16,
     dst_port: u16,
@@ -262,7 +264,7 @@ fn ipv6_initial_fragment_m1_is_flagged_and_rejected_by_desync() {
     let payload = b"GET /frag HTTP/1.1\r\nX";
     let pkt = tcp_ack_v6(payload);
     let ip = parse_ip_packet(&pkt).expect("valid IPv6 first fragment");
-    assert!(ip.is_ipv6);
+    assert_eq!(ip.family, IpFamily::V6);
     assert_eq!(ip.frag_off, 0);
     assert!(
         ip.is_fragmented,
@@ -335,7 +337,7 @@ fn ipv6_non_initial_fragment_keeps_l3_only() {
     let garbage = vec![0u8; 20];
     let pkt = ipv6_fragment_packet(SERVER_V6, CLIENT_V6, 0x0008, 6, &garbage);
     let ip = parse_ip_packet(&pkt).expect("valid IPv6 non-initial fragment");
-    assert!(ip.is_ipv6);
+    assert_eq!(ip.family, IpFamily::V6);
     assert_eq!(ip.frag_off, 1);
     assert!(ip.is_fragmented);
     assert_eq!(ip.proto, 44, "non-initial fragment must not expose next L4");
@@ -370,9 +372,9 @@ fn build_desync_inject_packet_uses_badsum_and_clamps_ttl_ipv4() {
     let ip = parse_ip_packet(&synack).expect("valid IPv4 SYN-ACK");
     let mut out = [0u8; 128];
 
-    let (len, is_ipv6, dst) =
+    let (len, family, dst) =
         build_desync_inject_packet(&synack, ip, 3, &mut out).expect("inject packet");
-    assert!(!is_ipv6);
+    assert_eq!(family, IpFamily::V4);
     assert_eq!(&dst[..4], &DST_V4);
     assert_eq!(out[8], 3);
     assert_eq!(&out[40..len], b"GET / HTTP/1.1\r\n");
@@ -403,9 +405,9 @@ fn build_desync_inject_packet_uses_badsum_ipv6_and_clamps_ttl() {
     let ip = parse_ip_packet(&synack).expect("valid IPv6 SYN-ACK");
     let mut out = [0u8; 128];
 
-    let (len, is_ipv6, dst) =
+    let (len, family, dst) =
         build_desync_inject_packet(&synack, ip, 9, &mut out).expect("inject packet");
-    assert!(is_ipv6);
+    assert_eq!(family, IpFamily::V6);
     assert_eq!(dst, SERVER_V6);
     assert_eq!(out[7], 8);
     assert_eq!(&out[60..len], b"GET / HTTP/1.1\r\n");
@@ -676,26 +678,26 @@ fn raw_injector_supports_reports_available_socket_families() {
         return;
     };
 
-    let supports_v4 = injector.supports(false);
-    let supports_v6 = injector.supports(true);
+    let supports_v4 = injector.supports(IpFamily::V4);
+    let supports_v6 = injector.supports(IpFamily::V6);
     assert!(
         supports_v4 || supports_v6,
         "open() must leave at least one usable socket family"
     );
-    assert_eq!(supports_v4, injector.supports(false));
-    assert_eq!(supports_v6, injector.supports(true));
+    assert_eq!(supports_v4, injector.supports(IpFamily::V4));
+    assert_eq!(supports_v6, injector.supports(IpFamily::V6));
 
     // A family reported as unsupported must fail with NotConnected instead of
     // pretending to send, so the caller can fall back to NFQUEUE-only handling.
     if !supports_v4 {
         let err = injector
-            .send_packet(&[0u8; 20], false, [0u8; 16])
+            .send_packet(&[0u8; 20], IpFamily::V4, [0u8; 16])
             .expect_err("unsupported IPv4 injector must reject send");
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
     if !supports_v6 {
         let err = injector
-            .send_packet(&[0u8; 40], true, [0u8; 16])
+            .send_packet(&[0u8; 40], IpFamily::V6, [0u8; 16])
             .expect_err("unsupported IPv6 injector must reject send");
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
@@ -737,7 +739,10 @@ fn port_matches_desync_is_wildcard_when_empty_and_checks_only_the_declared_prefi
         assert!(cfg.port_matches_desync(port), "port {port} is configured");
     }
     for port in [1u16, 22, 81, 8443, 65535] {
-        assert!(!cfg.port_matches_desync(port), "port {port} is not configured");
+        assert!(
+            !cfg.port_matches_desync(port),
+            "port {port} is not configured"
+        );
     }
 
     // Slots beyond desync_ports_len must never be consulted.
@@ -747,7 +752,10 @@ fn port_matches_desync_is_wildcard_when_empty_and_checks_only_the_declared_prefi
     // desync_ports_len is clamped to DESYNC_MAX_PORTS (8) by port_matches_desync.
     cfg.desync_ports_len = 255;
     for port in [80u16, 443, 8080, 1234] {
-        assert!(cfg.port_matches_desync(port), "port {port} is in the first 8 slots");
+        assert!(
+            cfg.port_matches_desync(port),
+            "port {port} is in the first 8 slots"
+        );
     }
 
     // Port 22 can be configured explicitly: the SSH exemption lives in the
@@ -765,7 +773,10 @@ fn synack_filter_uses_server_src_port_and_requires_the_ssh_caller_guard() {
     let info = parse_tcp_from_ip(&synack, ip).expect("SYN-ACK TCP info");
     assert_eq!(info.tcp_flags & 0x12, 0x12, "fixture must be SYN+ACK");
     assert_eq!(info.src_port, 443, "server port is the source port");
-    assert_eq!(info.dst_key.dst_port, 50000, "client port is the destination");
+    assert_eq!(
+        info.dst_key.dst_port, 50000,
+        "client port is the destination"
+    );
 
     let mut cfg = PacketConfig::default();
     cfg.desync_ports[0] = 443;
@@ -819,7 +830,7 @@ fn is_intranet_dst_classifies_ipv4_private_cgnat_link_local_and_special_ranges()
     ];
     for addr in intranet {
         assert!(
-            is_intranet_dst(false, &parse_v4_dst(addr)),
+            is_intranet_dst(IpFamily::V4, &parse_v4_dst(addr)),
             "{addr} must be treated as intranet"
         );
     }
@@ -844,14 +855,14 @@ fn is_intranet_dst_classifies_ipv4_private_cgnat_link_local_and_special_ranges()
     ];
     for addr in not_intranet {
         assert!(
-            !is_intranet_dst(false, &parse_v4_dst(addr)),
+            !is_intranet_dst(IpFamily::V4, &parse_v4_dst(addr)),
             "{addr} must not be treated as intranet"
         );
     }
 
     // Only the first four bytes are consulted for IPv4 destinations.
     let public_with_tail = [93u8, 184, 216, 34, 192, 168, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert!(!is_intranet_dst(false, &public_with_tail));
+    assert!(!is_intranet_dst(IpFamily::V4, &public_with_tail));
 }
 
 #[test]
@@ -876,7 +887,7 @@ fn is_intranet_dst_classifies_ipv6_loopback_unspecified_ula_link_local_and_multi
     ];
     for addr in intranet {
         assert!(
-            is_intranet_dst(true, &parse_v6_dst(addr)),
+            is_intranet_dst(IpFamily::V6, &parse_v6_dst(addr)),
             "{addr} must be treated as intranet"
         );
     }
@@ -890,31 +901,23 @@ fn is_intranet_dst_classifies_ipv6_loopback_unspecified_ula_link_local_and_multi
     ];
     for addr in not_intranet {
         assert!(
-            !is_intranet_dst(true, &parse_v6_dst(addr)),
+            !is_intranet_dst(IpFamily::V6, &parse_v6_dst(addr)),
             "{addr} must not be treated as intranet"
         );
     }
 
     // IPv4-mapped IPv6 destinations are unwrapped and classified using the
     // embedded IPv4 address, matching the kernel's dual-stack behaviour.
-    for addr in [
-        "::ffff:192.168.1.1",
-        "::ffff:10.0.0.1",
-        "::ffff:127.0.0.1",
-    ] {
+    for addr in ["::ffff:192.168.1.1", "::ffff:10.0.0.1", "::ffff:127.0.0.1"] {
         assert!(
-            is_intranet_dst(true, &parse_v6_dst(addr)),
+            is_intranet_dst(IpFamily::V6, &parse_v6_dst(addr)),
             "IPv4-mapped {addr} must be treated as intranet"
         );
     }
-    let mapped_public = [
-        "::ffff:93.184.216.34",
-        "::ffff:8.8.8.8",
-        "::ffff:1.1.1.1",
-    ];
+    let mapped_public = ["::ffff:93.184.216.34", "::ffff:8.8.8.8", "::ffff:1.1.1.1"];
     for addr in mapped_public {
         assert!(
-            !is_intranet_dst(true, &parse_v6_dst(addr)),
+            !is_intranet_dst(IpFamily::V6, &parse_v6_dst(addr)),
             "IPv4-mapped {addr} must not be treated as intranet"
         );
     }
@@ -923,8 +926,8 @@ fn is_intranet_dst_classifies_ipv6_loopback_unspecified_ula_link_local_and_multi
 #[test]
 fn bypass_intranet_flag_only_skips_injection_for_intranet_destinations() {
     // Mirror of main.rs:350-352: skip = bypass_intranet && is_intranet_dst(...).
-    let would_skip = |bypass_intranet: u8, is_ipv6: bool, dst: &[u8; 16]| {
-        bypass_intranet != 0 && is_intranet_dst(is_ipv6, dst)
+    let would_skip = |bypass_intranet: u8, family: IpFamily, dst: &[u8; 16]| {
+        bypass_intranet != 0 && is_intranet_dst(family, dst)
     };
 
     let private4 = parse_v4_dst("192.168.1.1");
@@ -932,14 +935,14 @@ fn bypass_intranet_flag_only_skips_injection_for_intranet_destinations() {
     let private6 = parse_v6_dst("fd00::1");
     let public6 = parse_v6_dst("2001:4860:4860::8888");
 
-    assert!(would_skip(1, false, &private4));
-    assert!(!would_skip(1, false, &public4));
-    assert!(would_skip(1, true, &private6));
-    assert!(!would_skip(1, true, &public6));
+    assert!(would_skip(1, IpFamily::V4, &private4));
+    assert!(!would_skip(1, IpFamily::V4, &public4));
+    assert!(would_skip(1, IpFamily::V6, &private6));
+    assert!(!would_skip(1, IpFamily::V6, &public6));
 
     // --no-bypass-intranet sets bypass_intranet = 0, which must never skip.
-    assert!(!would_skip(0, false, &private4));
-    assert!(!would_skip(0, true, &private6));
+    assert!(!would_skip(0, IpFamily::V4, &private4));
+    assert!(!would_skip(0, IpFamily::V6, &private6));
     assert_eq!(
         PacketConfig::default().bypass_intranet,
         0,
@@ -1084,15 +1087,10 @@ fn failed_reorder_send_or_truncate_does_not_pollute_budget_or_reordered_seq_end(
     let mut pkt = ipv4_packet(SRC_V4, DST_V4, 6, 0x4000, 0x7778, &tcp);
     set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
     let ip = parse_ip_packet(&pkt).unwrap();
-    assert!(truncate_desync_reorder_first_half(
-        &mut pkt,
-        ip,
-        20,
-        40,
-        payload.len() + 1,
-        split
-    )
-    .is_none());
+    assert!(
+        truncate_desync_reorder_first_half(&mut pkt, ip, 20, 40, payload.len() + 1, split)
+            .is_none()
+    );
     assert!(dfa.desync_reorder_budget_remaining(1500, 8));
     assert_eq!(dfa.reordered_seq_end, None);
 
@@ -1101,19 +1099,11 @@ fn failed_reorder_send_or_truncate_does_not_pollute_budget_or_reordered_seq_end(
     let mut pkt = ipv4_packet(SRC_V4, DST_V4, 6, 0x4000, 0x7779, &tcp);
     set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
     let ip = parse_ip_packet(&pkt).unwrap();
-    let second = build_desync_reorder_second_half(
-        &pkt,
-        ip,
-        20,
-        40,
-        payload.len(),
-        split,
-        &mut second_buf,
-    )
-    .expect("ACK payload can be split");
-    let first_len =
-        truncate_desync_reorder_first_half(&mut pkt, ip, 20, 40, payload.len(), split)
-            .expect("first half truncates");
+    let second =
+        build_desync_reorder_second_half(&pkt, ip, 20, 40, payload.len(), split, &mut second_buf)
+            .expect("ACK payload can be split");
+    let first_len = truncate_desync_reorder_first_half(&mut pkt, ip, 20, 40, payload.len(), split)
+        .expect("first half truncates");
     assert_eq!(first_len, 40 + split);
     assert_eq!(second.split_point, split);
 
@@ -1138,27 +1128,28 @@ fn resolve_verdict_after_reorder_matrix_keeps_ua_rewriting_on_the_cpu_path() {
 
     // Without a successful reorder no verdict is changed, regardless of budget.
     for verdict in all {
-        for budget in [false, true] {
-            assert_eq!(
-                resolve_verdict_after_reorder(verdict, false, budget),
-                verdict
-            );
-        }
+        assert_eq!(
+            resolve_verdict_after_reorder(verdict, ReorderStatus::Unchanged),
+            verdict
+        );
     }
 
-    for budget in [false, true] {
+    for status in [
+        ReorderStatus::BudgetExhausted,
+        ReorderStatus::BudgetRemaining,
+    ] {
         // close-offload would delete the session and apply connmark 45; after a
         // reorder the retransmitted first half must still be intercepted.
         assert_eq!(
-            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, true, budget),
+            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, status),
             FlowVerdict::HttpKeepAlive
         );
         assert_eq!(
-            resolve_verdict_after_reorder(FlowVerdict::HttpKeepAlive, true, budget),
+            resolve_verdict_after_reorder(FlowVerdict::HttpKeepAlive, status),
             FlowVerdict::HttpKeepAlive
         );
         assert_eq!(
-            resolve_verdict_after_reorder(FlowVerdict::NeedMore, true, budget),
+            resolve_verdict_after_reorder(FlowVerdict::NeedMore, status),
             FlowVerdict::NeedMore
         );
     }
@@ -1166,11 +1157,11 @@ fn resolve_verdict_after_reorder_matrix_keeps_ua_rewriting_on_the_cpu_path() {
     // Multi-packet non-HTTP handshakes (e.g. fragmented TLS ClientHello) keep
     // the session alive until reorder budget is exhausted, then offload.
     assert_eq!(
-        resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, true),
+        resolve_verdict_after_reorder(FlowVerdict::NotHttp, ReorderStatus::BudgetRemaining),
         FlowVerdict::NeedMore
     );
     assert_eq!(
-        resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, false),
+        resolve_verdict_after_reorder(FlowVerdict::NotHttp, ReorderStatus::BudgetExhausted),
         FlowVerdict::NotHttp
     );
 }
@@ -1249,22 +1240,12 @@ fn assert_reorder_ua_safety(request: &[u8], secret_ua: &[u8]) {
     set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
     let ip = parse_ip_packet(&pkt).expect("valid rewritten packet");
     let mut second_buf = Vec::new();
-    let second_meta = build_desync_reorder_second_half(
-        &pkt,
-        ip,
-        20,
-        40,
-        rewritten.len(),
-        split,
-        &mut second_buf,
-    )
-    .expect("second half builds");
+    let second_meta =
+        build_desync_reorder_second_half(&pkt, ip, 20, 40, rewritten.len(), split, &mut second_buf)
+            .expect("second half builds");
     assert_eq!(second_meta.split_point, split);
     assert_eq!(&second_buf[40..second_meta.pkt_len], second);
-    assert_eq!(
-        second_meta.second_seq,
-        1000u32.wrapping_add(split as u32)
-    );
+    assert_eq!(second_meta.second_seq, 1000u32.wrapping_add(split as u32));
     let first_len =
         truncate_desync_reorder_first_half(&mut pkt, ip, 20, 40, rewritten.len(), split)
             .expect("first half truncates");
@@ -1275,7 +1256,7 @@ fn assert_reorder_ua_safety(request: &[u8], secret_ua: &[u8]) {
     // must still see and rewrite the complete UA.
     let mut retransmitted = request[..split].to_vec();
     let mut retransmit_spans = SmallVec::new();
-    scan_stateless(&mut retransmitted, &mut retransmit_spans);
+    scan_stateless(&retransmitted, &mut retransmit_spans);
     assert!(
         !retransmit_spans.is_empty(),
         "stateless fallback must find the UA in the retransmitted first half"
@@ -1361,10 +1342,14 @@ fn ipv4_tfo_syn_with_http_payload_is_parsed_and_ua_rewritten() {
     set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
 
     let ip = parse_ip_packet(&pkt).expect("valid IPv4 TFO SYN");
-    assert!(!ip.is_ipv6);
+    assert_eq!(ip.family, IpFamily::V4);
     assert!(!ip.is_fragmented);
     let info = parse_tcp_from_ip(&pkt, ip).expect("TFO SYN must expose its TCP header");
-    assert_eq!(info.tcp_flags & 0x12, 0x02, "fixture must be SYN without ACK");
+    assert_eq!(
+        info.tcp_flags & 0x12,
+        0x02,
+        "fixture must be SYN without ACK"
+    );
     assert_eq!(info.seq, 0x1000);
     assert_eq!(info.payload_len, payload.len());
     assert_eq!(
@@ -1374,19 +1359,24 @@ fn ipv4_tfo_syn_with_http_payload_is_parsed_and_ua_rewritten() {
 
     // main.rs only fast-paths payload_len == 0, so a payload-bearing SYN reaches
     // the streaming DFA exactly like an ACK segment.
-    let mut dfa = HttpStreamDfa::new();
+    let mut stream = crate::tcp_stream::TcpStream::new();
     let mut spans = SmallVec::new();
-    dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
+    stream.observe_syn(info.seq);
+    let payload_seq = info.seq.wrapping_add(1);
     assert_eq!(
-        dfa.feed(
+        stream.feed_segment(
+            payload_seq,
             &pkt[info.payload_offset..info.payload_offset + info.payload_len],
             &mut spans
         ),
-        FlowVerdict::HttpCloseOffload,
+        Some(FlowVerdict::HttpCloseOffload),
         "TFO SYN HTTP request must be recognized"
     );
     assert_eq!(spans.len(), 1, "exactly one User-Agent value");
-    assert_eq!(dfa.next_seq, Some(info.seq.wrapping_add(payload.len() as u32)));
+    assert_eq!(
+        stream.sequence_offset(payload_seq.wrapping_add(payload.len() as u32)),
+        Some(0)
+    );
 
     rewrite_ua_spans(
         &mut pkt[info.payload_offset..info.payload_offset + info.payload_len],
@@ -1445,7 +1435,10 @@ fn syn_timestamp_after_long_nop_prefix_is_cleared_with_valid_checksum() {
         let mut options = vec![1; nop_len];
         options.extend_from_slice(&[8, 10, 0, 0, 0, 1, 0, 0, 0, 2]);
         let tcp = tcp_segment(40000, 443, 100, 0, 0x02, 64240, &options, &[]);
-        let cfg = PacketConfig { tcp_ts_clear: 1, ..Default::default() };
+        let cfg = PacketConfig {
+            tcp_ts_clear: 1,
+            ..Default::default()
+        };
         for ipv6 in [false, true] {
             let (mut pkt, off) = if ipv6 {
                 let mut pkt = ipv6_packet(CLIENT_V6, SERVER_V6, 6, &tcp);
@@ -1458,7 +1451,9 @@ fn syn_timestamp_after_long_nop_prefix_is_cleared_with_valid_checksum() {
             };
             let ip = parse_ip_packet(&pkt).unwrap();
             assert!(apply_l3_l4_mutations(&mut pkt, ip, &cfg).tcp_ts_cleared);
-            assert!(pkt[off + 20..off + 20 + options.len()].iter().all(|b| *b == 1));
+            assert!(pkt[off + 20..off + 20 + options.len()]
+                .iter()
+                .all(|b| *b == 1));
             let expected = if ipv6 {
                 compute_tcp_checksum_ipv6(&CLIENT_V6, &SERVER_V6, &pkt[off..])
             } else {
@@ -1537,9 +1532,9 @@ fn desync_inject_ttl_builder_matches_cli_clamp_range() {
     let mut out = [0u8; 128];
 
     for ttl in 0..=u8::MAX {
-        let (len, is_ipv6, _) = build_desync_inject_packet(&synack, ip, ttl, &mut out)
+        let (len, family, _) = build_desync_inject_packet(&synack, ip, ttl, &mut out)
             .expect("IPv4 SYN-ACK is injectable");
-        assert!(!is_ipv6);
+        assert_eq!(family, IpFamily::V4);
         assert!(len > 40);
         let expected = if ttl == 0 { 3 } else { ttl.min(8) };
         assert_eq!(out[8], expected, "inject ttl {ttl} must map to {expected}");
@@ -1590,21 +1585,21 @@ fn raw_injector_not_connected_contract_when_a_family_is_unavailable() {
         }
     };
 
-    let supports_v4 = injector.supports(false);
-    let supports_v6 = injector.supports(true);
+    let supports_v4 = injector.supports(IpFamily::V4);
+    let supports_v6 = injector.supports(IpFamily::V6);
     assert!(supports_v4 || supports_v6);
-    assert_eq!(supports_v4, injector.supports(false));
-    assert_eq!(supports_v6, injector.supports(true));
+    assert_eq!(supports_v4, injector.supports(IpFamily::V4));
+    assert_eq!(supports_v6, injector.supports(IpFamily::V6));
 
     if !supports_v4 {
         let err = injector
-            .send_packet(&[0u8; 20], false, [0u8; 16])
+            .send_packet(&[0u8; 20], IpFamily::V4, [0u8; 16])
             .expect_err("missing IPv4 raw socket must reject send");
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
     if !supports_v6 {
         let err = injector
-            .send_packet(&[0u8; 40], true, [0u8; 16])
+            .send_packet(&[0u8; 40], IpFamily::V6, [0u8; 16])
             .expect_err("missing IPv6 raw socket must reject send");
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
