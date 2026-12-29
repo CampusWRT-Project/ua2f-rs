@@ -329,7 +329,6 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
                 &PathBuf::from(obj),
                 iface,
                 &cfg.ebpf_dir,
-                &cfg.ua_template,
                 cfg.pkt_cfg,
             ) {
                 Ok(fp) => {

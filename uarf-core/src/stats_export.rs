@@ -80,14 +80,18 @@ fn aggregate(ct: &RuntimeStats, queues: &[Arc<RuntimeStats>], sessions: &Session
 
 pub fn tc_snapshot(stats: Option<uarf_common::Stats>, iface: Option<&str>, dir: &str) -> Value {
     let attached = iface.is_some();
-    let valid = !attached || stats.is_some();
+    let valid = !attached || stats.is_some_and(|s| s.conserved());
+    let mut tc =
+        json!({"attached":attached,"iface":iface.unwrap_or(""),"dir":if attached{dir}else{""}});
     let s = stats.unwrap_or_default();
-    let mut tc = json!({"attached":attached,"iface":iface.unwrap_or(""),"dir":if attached{dir}else{""},
-        "packets_seen":valid.then_some(s.packets_seen),"ua_rewritten":valid.then_some(s.ua_rewritten),
-        "fallback_to_nfq":valid.then_some(s.fallback_to_nfq),"ttl_rewritten":valid.then_some(s.ttl_rewritten),
-        "ipid_zeroed":valid.then_some(s.ipid_zeroed),"tcp_ts_cleared":valid.then_some(s.tcp_ts_cleared),
-        "tcp_win_rewritten":valid.then_some(s.tcp_win_rewritten),"quic_blocked":valid.then_some(s.quic_blocked)});
+    for (name, value) in s.counters().into_iter().chain([
+        ("ts_cleared", s.tcp_ts_cleared),
+        ("win_clamped", s.tcp_win_rewritten),
+    ]) {
+        tc[name] = json!(valid.then_some(value));
+    }
     exact(&mut tc);
+    tc["abi_version"] = json!(attached.then_some(uarf_common::UARF_EBPF_ABI_VERSION));
     tc
 }
 
@@ -176,8 +180,8 @@ impl Publisher<'_> {
             "interval_ms":self.config.stats_interval*1000,"valid_for_ms":6000,
             "ts":unix_now_secs(),"uptime_s":now.saturating_sub(start)/1000,"state":if stopping{"stopping"}else{"running"},
             "degraded":reason!="ok","reason":reason,"queue_ready":ready,
-            "coverage_state":if ready && valid{"partial"}else{"unknown"},"counter_source":if nfq["ct_unavailable"]!=0 && tc["attached"]==false{"nfqueue"}else{"mixed"},
-            "validity":{"topology":false,"capacity":pressure_reason!="sensor_missing","counters":valid && ready,"links":links},
+            "coverage_state":if ready && valid && links{"partial"}else{"unknown"},"counter_source":if nfq["ct_unavailable"]!=0 && tc["attached"]==false{"nfqueue"}else{"mixed"},
+            "validity":{"topology":false,"capacity":pressure_reason!="sensor_missing","counters":valid && ready && links,"links":links},
             "pressure":pressure.label(),"pressure_reason":pressure_reason,"loss_epoch":loss,
             "admission":{"open":open && ready,"admitted":nfq["admitted"],"refused":nfq["admission_refused"],
                 "counters_u64":{"admitted":nfq["counters_u64"]["admitted"],"refused":nfq["counters_u64"]["admission_refused"]}},
@@ -263,6 +267,18 @@ mod contract {
             errors: 0,
         };
         let counters = uarf_common::Stats {
+            entered: 9_007_199_254_741_006,
+            ineligible: 2,
+            handled: 8,
+            deferred: 9_007_199_254_740_993,
+            dropped: 3,
+            ecn_cleared: 6,
+            desync_hint: 42,
+            parse_error: 1,
+            empty_fast_handled: 7,
+            helper_error: 2,
+            ipv4: 9_007_199_254_740_998,
+            ipv6: 8,
             packets_seen: 9_007_199_254_740_993,
             ua_rewritten: 1,
             fallback_to_nfq: 10,
@@ -285,7 +301,25 @@ mod contract {
             assert_eq!(ebpf["attached"], true);
             assert_eq!(ebpf["iface"], "br-lan");
             assert_eq!(ebpf["dir"], direction);
+            assert_eq!(ebpf["abi_version"], 3);
+            assert_eq!(ebpf["counters_u64"].as_object().unwrap().len(), 25);
+            assert!(stats["nfq"].get("entered").is_none());
+            assert!(stats["totals"].get("entered").is_none());
             for (key, expected) in [
+                ("entered", counters.entered),
+                ("ineligible", counters.ineligible),
+                ("handled", counters.handled),
+                ("deferred", counters.deferred),
+                ("dropped", counters.dropped),
+                ("ecn_cleared", counters.ecn_cleared),
+                ("desync_hint", counters.desync_hint),
+                ("parse_error", counters.parse_error),
+                ("empty_fast_handled", counters.empty_fast_handled),
+                ("helper_error", counters.helper_error),
+                ("ipv4", counters.ipv4),
+                ("ipv6", counters.ipv6),
+                ("ts_cleared", counters.tcp_ts_cleared),
+                ("win_clamped", counters.tcp_win_rewritten),
                 ("packets_seen", counters.packets_seen),
                 ("ua_rewritten", counters.ua_rewritten),
                 ("fallback_to_nfq", counters.fallback_to_nfq),
@@ -310,6 +344,19 @@ mod contract {
             assert!(!text.contains("private-user-agent"));
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_tc_sample_is_unknown() {
+        let torn = uarf_common::Stats {
+            entered: 1,
+            ..Default::default()
+        };
+        let tc = tc_snapshot(Some(torn), Some("lan"), "ingress");
+        for (key, _) in torn.counters() {
+            assert_eq!(tc.get(key), Some(&Value::Null));
+            assert_eq!(tc["counters_u64"].get(key), Some(&Value::Null));
+        }
     }
 
     #[test]

@@ -23,6 +23,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   EBPF_TOOLCHAIN: nightly-2025-12-01
+  UARF_EBPF_ABI_VERSION: 3
+  UARF_EBPF_SHA256: 31506c8374c4f0ccd146efd967b6c60c4a6772928e3ca1a39a58ae49a4c976d7
   NIGHTLY_TOOLCHAIN: nightly-2025-12-01
   BPF_LINKER_VERSION: v0.13.0
   BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
@@ -57,7 +59,7 @@ jobs:
       - name: Run workspace unit tests
         run: |
           cargo test --locked --workspace
-          cargo test --locked -p uarf-core --no-default-features
+          cargo test --locked --workspace --no-default-features
 
       - name: Test OpenWrt init and release packaging scripts
         run: |
@@ -87,23 +89,13 @@ jobs:
 
       - name: Compile uarf-ebpf bytecode
         run: |
-          # xtask copies the release ELF into openwrt. Hash the checkout first.
-          COMMITTED_SHA=""
-          if [ -f openwrt/uarf/files/uarf-ebpf ]; then
-            COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
-          fi
-          test -n "$COMMITTED_SHA"
+          # Check each side of the v3 pair independently. xtask overwrites the packaged ELF.
+          echo "$UARF_EBPF_SHA256  openwrt/uarf/files/uarf-ebpf" | sha256sum --check --strict -
+          python3 -c 'import os, scripts.verify_ebpf as v; assert v.ABI_VERSION == int(os.environ["UARF_EBPF_ABI_VERSION"])'
           cargo run --locked -p xtask -- build-ebpf --release
-          file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
-          if [ -n "$COMMITTED_SHA" ]; then
-            BUILT_SHA="$(sha256sum uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf | awk '{print $1}')"
-            echo "Built uarf-ebpf SHA256:     ${BUILT_SHA}"
-            echo "Committed uarf-ebpf SHA256: ${COMMITTED_SHA}"
-            if [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then
-              echo "::error::Unreviewed bytecode drift"
-              exit 1
-            fi
-          fi
+          built=uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
+          echo "$UARF_EBPF_SHA256  $built" | sha256sum --check --strict -
+          python3 scripts/verify_ebpf.py "$built"
 
       - name: Upload uarf-ebpf artifact
         uses: actions/upload-artifact@v7

@@ -26,7 +26,7 @@ PY
 }
 fixture_elf "$FAKE_BIN" 2 62
 chmod 0755 "$FAKE_BIN"
-fixture_elf "$FAKE_EBPF" 2 247
+cp "$ROOT/openwrt/uarf/files/uarf-ebpf" "$FAKE_EBPF"
 
 # 1. x86_64 with eBPF + leading 'v' version normalization
 bash "$ROOT/scripts/package_release.sh" \
@@ -46,6 +46,14 @@ args=(--target x86_64-unknown-linux-musl --version v0.1.0-git.abc1234 --bin "$FA
 verify_x86() {
   bash "$ROOT/scripts/verify_package_release.sh" "${args[@]}" --ebpf "$FAKE_EBPF" --dist-dir "$1"
 }
+grep -q '"abi":3' "$TMP_DIR"/dist-x86/*.inventory.json
+fixture_elf "$TMP_DIR/unpaired.o" 2 247
+if bash "$ROOT/scripts/package_release.sh" "${args[@]}" --ebpf "$TMP_DIR/unpaired.o" \
+    --out-dir "$TMP_DIR/unpaired" >"$TMP_DIR/unpaired.log" 2>&1; then
+  echo 'FAIL: accepted an unpaired eBPF object' >&2
+  exit 1
+fi
+grep -q 'ABI v3 SHA-256 mismatch' "$TMP_DIR/unpaired.log"
 for mask in 022 027 077; do
   (umask "$mask"; verify_x86 "$TMP_DIR/dist-x86")
   echo "[test_package_release] recorded modes verified under umask $mask"
@@ -54,7 +62,7 @@ done
 # Export only the files the packager needs. Do not inherit a parent checkout's epoch.
 export_dir="$TMP_DIR/export"
 mkdir -p "$export_dir/scripts" "$export_dir/openwrt/uarf"
-cp "$ROOT/scripts/package_release.sh" "$ROOT/scripts/release_inventory.py" "$export_dir/scripts/"
+cp "$ROOT/scripts/package_release.sh" "$ROOT/scripts/release_inventory.py" "$ROOT/scripts/verify_ebpf.py" "$export_dir/scripts/"
 export SOURCE_COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 cp -R "$ROOT/openwrt/uarf/files" "$export_dir/openwrt/uarf/"
 pack="$export_dir/scripts/package_release.sh"

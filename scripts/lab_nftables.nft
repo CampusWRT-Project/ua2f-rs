@@ -26,7 +26,8 @@ table inet uarf_lab {
     # Preserve policy marks and keep both HTTP outcomes on the replay path.
     meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002c ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return
     meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002d ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return
-    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000 counter return
+    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return
+    meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000
     meta l4proto tcp ct direction original ct mark & 0x000fffff == 43 return
     tcp dport { 22, 443 } return
 

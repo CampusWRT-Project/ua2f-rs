@@ -100,7 +100,8 @@ flowchart TD
   - `ingress`（默认，推荐）：挂载在 LAN 桥接口（如 `br-lan`）入方向；执行 TTL 归一化时自动按 **`ttl + 1`** 写入，经路由器三层转发减 1 后在 WAN 出口恰好等于用户配置的 `ttl`。
   - `egress`：挂载在出方向（部分场景按需选用）。
 - **优雅降级**：若内核缺少 BPF 支持、对象文件缺失或 verifier 拒绝加载，`uarf-core` 自动打印告警并无缝回退至纯 NFQUEUE 模式，不影响基本功能。
-- **实机验证**：已通过 Linux 6.18.60（MediaTek Filogic aarch64）与 Linux 6.6.110（OpenWrt 24.10.4 x86）内核 verifier 检验（精简分支结构，避免 1M 指令复杂度上限）。
+- **版本配对**　ABI v3 的加载器在挂载前检查 ELF 的 SHA-256。升级或回滚时请同时替换守护进程和 ELF。旧版的实机验证结果不适用于新对象，Linux 6.6 无内核 BTF 环境和物理板卡仍需分别验收。
+- **计数口径**　流量排空后，`ebpf.entered` 等于 `ineligible`、`handled`、`deferred` 和 `dropped` 之和。TC 只对完整的 IPv4 纯 ACK 提出空包候选，防火墙确认原方向后才可跳过排队。队列收包和裁决数分别读取 `nfq.packets_received` 与 `nfq.verdicts_sent`。
 
 ### 3.2 多核并发 NFQUEUE 架构
 

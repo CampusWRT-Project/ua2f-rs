@@ -40,13 +40,12 @@ impl ConnMark {
 
 pub const DEFAULT_QUEUE_START: u16 = 10010;
 pub const DEFAULT_QUEUE_COUNT: u16 = 4;
-pub const MAX_UA_TEMPLATE_LEN: usize = 256;
 pub const DESYNC_MAX_PORTS: usize = 8;
 pub const DESYNC_REORDER_SO_MARK: u32 = 0x200ce;
 pub const DESYNC_INJECT_SO_MARK: u32 = 0x200cf;
 pub const UARF_RESERVED_MARK_MASK: u32 = 0x000f_ffff;
 pub const MIN_REWRITE_TTL: u8 = 10;
-pub const UARF_EBPF_ABI_VERSION: u32 = 2;
+pub const UARF_EBPF_ABI_VERSION: u32 = 3;
 
 /// Strips bits reserved by UARF's internal connmark and skb-mark protocol so an
 /// external policy-routing mask (such as `0xf000_0000` for dual-WAN routing)
@@ -56,15 +55,15 @@ pub const fn sanitize_preserve_mark_mask(mask: u32) -> u32 {
     mask & !UARF_RESERVED_MARK_MASK
 }
 
-/// Packet skb->mark values set by `uarf-ebpf` TC fast-path to tell nftables that
-/// User-Agent rewriting already completed in-kernel and NFQUEUE can be bypassed.
+/// Legacy HTTP marks remain reserved. ABI v3 only nominates a bare IPv4 ACK.
+/// The firewall confirms original direction before consuming the empty hint.
 pub const EBPF_SKB_MARK_HTTP_KEEPALIVE: u32 = 0x2002c;
 pub const EBPF_SKB_MARK_HTTP_CLOSE: u32 = 0x2002d;
 pub const EBPF_SKB_MARK_BYPASS_EMPTY: u32 = 0x2002e;
 
 /// Shared L3/L4 anti-detection and DPI desync configuration between `uarf-core` and `uarf-ebpf`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PacketConfig {
     pub ttl: u8,
     pub ipid_zero: u8,
@@ -141,72 +140,59 @@ impl FlowKey {
     }
 }
 
-/// Per-CPU eBPF template for User-Agent replacement (avoids 512-byte BPF stack limit).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct UaTemplate {
-    /// Replacement bytes; if `mode == 0`, every byte is filled with `fill_byte` (default `'F'`).
-    pub buf: [u8; MAX_UA_TEMPLATE_LEN],
-    /// Active template length when `mode == 1` (custom UA padded with spaces).
-    pub len: u32,
-    /// `0` = repeat `fill_byte` (`'F'`), `1` = custom template with space padding.
-    pub mode: u32,
-    pub fill_byte: u8,
-    pub _pad: [u8; 3],
-}
+// Define the wire layout, aggregation and exact export keys together. Never infer
+// queue receipt or stream verdicts from a TC continuation.
+macro_rules! tc_counters {
+    ($($field:ident),+ $(,)?) => {
+        /// ABI v3, slot 0 in the STATS per-CPU array. All words are native u64.
+        #[repr(C, align(8))]
+        #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+        pub struct Stats {
+            $(pub $field: u64,)+
+        }
 
-impl UaTemplate {
-    pub const fn default_f() -> Self {
-        Self {
-            buf: [b'F'; MAX_UA_TEMPLATE_LEN],
-            len: MAX_UA_TEMPLATE_LEN as u32,
-            mode: 0,
-            fill_byte: b'F',
-            _pad: [0; 3],
+        impl Stats {
+            pub fn accumulate(&mut self, other: &Self) -> Option<()> {
+                *self = Self {
+                    $($field: self.$field.checked_add(other.$field)?,)+
+                };
+                Some(())
+            }
+
+            pub fn counters(&self) -> [(&'static str, u64); 23] {
+                [$((stringify!($field), self.$field)),+]
+            }
         }
     }
 }
 
-/// Shared packet processing statistics (index 0 in BPF PerCpuArray or userspace counters).
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Stats {
-    pub packets_seen: u64,
-    pub ua_rewritten: u64,
-    pub fallback_to_nfq: u64,
-    pub non_http: u64,
-    pub http_keepalive: u64,
-    pub http_close_offload: u64,
-    pub ttl_rewritten: u64,
-    pub ipid_zeroed: u64,
-    pub tcp_ts_cleared: u64,
-    pub tcp_win_rewritten: u64,
-    pub quic_blocked: u64,
+tc_counters! {
+    // Legacy prefix. The HTTP, fallback and timestamp counters remain zero at TC.
+    packets_seen, ua_rewritten, fallback_to_nfq, non_http, http_keepalive,
+    http_close_offload, ttl_rewritten, ipid_zeroed, tcp_ts_cleared,
+    tcp_win_rewritten, quic_blocked,
+    // Exactly one of the following four terminal buckets per entry.
+    entered, ineligible, handled, deferred, dropped,
+    // Orthogonal actions, reasons and observed EtherTypes.
+    ecn_cleared, desync_hint, parse_error, empty_fast_handled, helper_error, ipv4, ipv6,
 }
 
 impl Stats {
-    #[inline]
-    pub fn accumulate(&mut self, other: &Self) {
-        self.packets_seen += other.packets_seen;
-        self.ua_rewritten += other.ua_rewritten;
-        self.fallback_to_nfq += other.fallback_to_nfq;
-        self.non_http += other.non_http;
-        self.http_keepalive += other.http_keepalive;
-        self.http_close_offload += other.http_close_offload;
-        self.ttl_rewritten += other.ttl_rewritten;
-        self.ipid_zeroed += other.ipid_zeroed;
-        self.tcp_ts_cleared += other.tcp_ts_cleared;
-        self.tcp_win_rewritten += other.tcp_win_rewritten;
-        self.quic_blocked += other.quic_blocked;
+    pub fn conserved(&self) -> bool {
+        self.ineligible
+            .checked_add(self.handled)
+            .and_then(|n| n.checked_add(self.deferred))
+            .and_then(|n| n.checked_add(self.dropped))
+            == Some(self.entered)
     }
 }
+
+const _: () = assert!(core::mem::size_of::<Stats>() == 184);
+const _: () = assert!(core::mem::size_of::<PacketConfig>() == 40);
 
 #[cfg(feature = "user")]
 // SAFETY: repr(C) IP bytes, port, family byte and explicit pad fill the 20-byte key.
 unsafe impl aya::Pod for FlowKey {}
-#[cfg(feature = "user")]
-// SAFETY: The byte array, two u32s, fill byte and three pad bytes accept every bit pattern.
-unsafe impl aya::Pod for UaTemplate {}
 #[cfg(feature = "user")]
 // SAFETY: repr(C) integer fields and explicit tail padding occupy all 40 bytes, with no references.
 unsafe impl aya::Pod for PacketConfig {}
@@ -222,8 +208,32 @@ mod tests {
     fn shared_map_layout_matches_the_prebuilt_object() {
         use core::mem::{offset_of, size_of};
         assert_eq!(size_of::<super::FlowKey>(), 20);
-        assert_eq!(size_of::<super::UaTemplate>(), 268);
-        assert_eq!(size_of::<Stats>(), 88);
+        assert_eq!(super::UARF_EBPF_ABI_VERSION, 3);
+        assert_eq!(size_of::<Stats>(), 184);
+        assert_eq!(core::mem::align_of::<Stats>(), 8);
+        assert_eq!(offset_of!(Stats, packets_seen), 0);
+        assert_eq!(offset_of!(Stats, ua_rewritten), 8);
+        assert_eq!(offset_of!(Stats, fallback_to_nfq), 16);
+        assert_eq!(offset_of!(Stats, non_http), 24);
+        assert_eq!(offset_of!(Stats, http_keepalive), 32);
+        assert_eq!(offset_of!(Stats, http_close_offload), 40);
+        assert_eq!(offset_of!(Stats, ttl_rewritten), 48);
+        assert_eq!(offset_of!(Stats, ipid_zeroed), 56);
+        assert_eq!(offset_of!(Stats, tcp_ts_cleared), 64);
+        assert_eq!(offset_of!(Stats, tcp_win_rewritten), 72);
+        assert_eq!(offset_of!(Stats, quic_blocked), 80);
+        assert_eq!(offset_of!(Stats, entered), 88);
+        assert_eq!(offset_of!(Stats, ineligible), 96);
+        assert_eq!(offset_of!(Stats, handled), 104);
+        assert_eq!(offset_of!(Stats, deferred), 112);
+        assert_eq!(offset_of!(Stats, dropped), 120);
+        assert_eq!(offset_of!(Stats, ecn_cleared), 128);
+        assert_eq!(offset_of!(Stats, desync_hint), 136);
+        assert_eq!(offset_of!(Stats, parse_error), 144);
+        assert_eq!(offset_of!(Stats, empty_fast_handled), 152);
+        assert_eq!(offset_of!(Stats, helper_error), 160);
+        assert_eq!(offset_of!(Stats, ipv4), 168);
+        assert_eq!(offset_of!(Stats, ipv6), 176);
         assert_eq!(size_of::<PacketConfig>(), 40);
         assert_eq!(offset_of!(PacketConfig, desync_ports), 20);
         assert_eq!(offset_of!(PacketConfig, clear_ecn), 36);
@@ -272,45 +282,40 @@ mod tests {
 
     #[test]
     fn stats_accumulate_sums_all_fields() {
-        let mut total = Stats::default();
-        let cpu0 = Stats {
-            packets_seen: 10,
+        let cpu = Stats {
+            packets_seen: 1,
             ua_rewritten: 2,
-            fallback_to_nfq: 1,
-            non_http: 3,
-            http_keepalive: 4,
-            http_close_offload: 5,
-            ttl_rewritten: 6,
-            ipid_zeroed: 7,
-            tcp_ts_cleared: 8,
-            tcp_win_rewritten: 9,
+            fallback_to_nfq: 3,
+            non_http: 4,
+            http_keepalive: 5,
+            http_close_offload: 6,
+            ttl_rewritten: 7,
+            ipid_zeroed: 8,
+            tcp_ts_cleared: 9,
+            tcp_win_rewritten: 10,
             quic_blocked: 11,
+            entered: 58,
+            ineligible: 13,
+            handled: 14,
+            deferred: 15,
+            dropped: 16,
+            ecn_cleared: 17,
+            desync_hint: 18,
+            parse_error: 19,
+            empty_fast_handled: 20,
+            helper_error: 21,
+            ipv4: 22,
+            ipv6: 23,
         };
-        let cpu1 = Stats {
-            packets_seen: 20,
-            ua_rewritten: 1,
-            fallback_to_nfq: 2,
-            non_http: 3,
-            http_keepalive: 4,
-            http_close_offload: 5,
-            ttl_rewritten: 6,
-            ipid_zeroed: 7,
-            tcp_ts_cleared: 8,
-            tcp_win_rewritten: 9,
-            quic_blocked: 12,
-        };
-        total.accumulate(&cpu0);
-        total.accumulate(&cpu1);
-        assert_eq!(total.packets_seen, 30);
-        assert_eq!(total.ua_rewritten, 3);
-        assert_eq!(total.fallback_to_nfq, 3);
-        assert_eq!(total.non_http, 6);
-        assert_eq!(total.http_keepalive, 8);
-        assert_eq!(total.http_close_offload, 10);
-        assert_eq!(total.ttl_rewritten, 12);
-        assert_eq!(total.ipid_zeroed, 14);
-        assert_eq!(total.tcp_ts_cleared, 16);
-        assert_eq!(total.tcp_win_rewritten, 18);
-        assert_eq!(total.quic_blocked, 23);
+        let mut total = Stats::default();
+        assert_eq!(total.accumulate(&cpu), Some(()));
+        assert_eq!(total.accumulate(&cpu), Some(()));
+        assert!(total.conserved());
+        for ((name, value), (_, expected)) in total.counters().into_iter().zip(cpu.counters()) {
+            assert_eq!(value, expected * 2, "{name}");
+        }
+        total.entered = u64::MAX;
+        assert!(!total.conserved());
+        assert_eq!(total.accumulate(&cpu), None);
     }
 }

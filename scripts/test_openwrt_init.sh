@@ -762,6 +762,8 @@ UCI_flow_offload="auto"
 start_service
 RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
+assert_contains "$RUNTIME_NFT_CONTENT" "meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return" "revalidate the pure ACK in the original direction"
+assert_contains "$RUNTIME_NFT_CONTENT" "    meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000" "discard unused empty hints without returning"
 assert_contains "$RUNTIME_NFT_CONTENT" "meta mark & 0x000fffff == 0x200cf meta mark set meta mark & 0xfff00000 counter return" "clears desync inject skb mark"
 assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
 assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"

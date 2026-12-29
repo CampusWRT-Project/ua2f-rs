@@ -1398,35 +1398,50 @@ fn ipv4_tfo_syn_with_http_payload_is_parsed_and_ua_rewritten() {
 
 #[test]
 fn ebpf_syn_initializes_stream_and_http_has_a_single_sequence_aware_owner() {
-    // SYNs must reach the sequence-aware owner, including empty SYNs and TFO.
-    const EBPF_SRC: &str = include_str!("../../uarf-ebpf/src/main.rs");
-    const SYN_BLOCK_START: &str = "if (tcp_flags & 0x12) == 0x02 && !intranet && dport != 22 {";
-    const NEXT_BLOCK: &str = "// Empty TCP segment (pure ACK / window update";
+    const EBPF: &str = concat!(
+        include_str!("../../uarf-ebpf/src/main.rs"),
+        include_str!("../../uarf-ebpf/src/ipv4.rs"),
+        include_str!("../../uarf-ebpf/src/ipv6.rs"),
+        include_str!("../../uarf-ebpf/src/rewrite.rs"),
+    );
+    let v4 = include_str!("../../uarf-ebpf/src/ipv4.rs");
+    let syn = v4.split_once("if tcp.flags & 0x12 == 0x02").unwrap().1;
+    let (syn, hint) = syn.split_once("if direct").unwrap();
+    assert!(syn.contains("return Outcome::Deferred;"));
+    assert!(!syn.contains("EBPF_SKB_MARK_BYPASS_EMPTY"));
+    assert!(hint.contains("tcp.flags == 0x10"));
+    assert!(hint.contains("tcp.doff == 0x50"));
+    assert!(hint.contains("cfg.is_ingress == 1"));
+    assert!(hint.contains("frame_len == ETH_HDR_LEN + 40"));
+    assert_eq!(EBPF.matches("(*skb).mark =").count(), 1);
+    assert!(EBPF.contains("(*ctx.skb.skb).mark &= !UARF_RESERVED_MARK_MASK"));
+    assert!(EBPF.contains("const TC_ACT_UNSPEC: i32 = -1;"));
+    assert!(EBPF.contains("classify(&ctx, stats).finish(stats)"));
+    for forbidden in [
+        "fn find_tcp_ts_option",
+        "fn find_ua",
+        "UA_TEMPLATE",
+        "FLOW_DESYNC",
+    ] {
+        assert!(!EBPF.contains(forbidden), "{forbidden}");
+    }
+    assert!(include_str!("../../openwrt/uarf/files/uarf.init")
+        .contains("ct direction original meta mark & 0x000fffff == 0x2002e"));
+}
 
-    let syn_start = EBPF_SRC
-        .find(SYN_BLOCK_START)
-        .expect("IPv4 SYN fast path must exist in uarf-ebpf/src/main.rs");
-    let syn_tail = &EBPF_SRC[syn_start..];
-    let syn_end = syn_tail
-        .find(NEXT_BLOCK)
-        .expect("IPv4 SYN fast path must end before the empty-ACK fast path");
-    let syn_block = &syn_tail[..syn_end];
-
-    assert!(
-        !syn_block.contains("if ip_tot_len <= ihl + tcp_doff {"),
-        "SYN fast path must not bypass NFQUEUE on an unproven zero total length"
-    );
-    assert_eq!(
-        syn_block.matches("EBPF_SKB_MARK_BYPASS_EMPTY").count(),
-        0,
-        "SYN must initialize NFQUEUE stream sequence state, even without payload"
-    );
-    assert!(
-        EBPF_SRC.contains("TFO SYN with payload"),
-        "the guard must document that a payload-bearing TFO SYN stays on NFQUEUE"
-    );
-    assert!(!EBPF_SRC.contains("fn find_tcp_ts_option"));
-    assert!(!EBPF_SRC.contains("fn find_ua"));
+#[test]
+#[cfg(feature = "ebpf")]
+fn tc_loader_accepts_only_the_packaged_abi_v3_bytes() {
+    use crate::runtime::ebpf_loader::verify_object;
+    let object = include_bytes!("../../openwrt/uarf/files/uarf-ebpf");
+    assert_eq!(uarf_common::UARF_EBPF_ABI_VERSION, 3);
+    assert_eq!(verify_object(object), Ok(()));
+    let mut changed = object.to_vec();
+    for byte in [5, 18, object.len() - 1] {
+        changed[byte] ^= 1;
+        assert!(verify_object(&changed).is_err());
+        changed[byte] ^= 1;
+    }
 }
 
 #[test]

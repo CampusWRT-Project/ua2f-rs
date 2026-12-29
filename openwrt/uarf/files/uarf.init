@@ -527,7 +527,8 @@ write_runtime_nft() {
 		echo "    # Sync ct mark for packets rewritten in-kernel by uarf-ebpf TC fast-path (preserve upper bits)"
 		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002c ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return"
 		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002d ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return"
-		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000 counter return"
+		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return"
+		echo "    meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000"
 		echo ""
 		if [ "$desync_inject" = "1" ]; then
 			# Reply inspection is optional injection, not UA protection. Respect

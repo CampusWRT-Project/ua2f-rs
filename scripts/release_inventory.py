@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tarfile
 
+from verify_ebpf import ABI_VERSION, ELF_SHA256, LAYOUT, MAPS
+
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = {
     "x86_64": ["x86_64"],
@@ -95,8 +97,8 @@ def package(directory, target, version, ebpf, verify):
             int.from_bytes(core[18:20], "little") == machine, "core target mismatch")
     if ebpf:
         obj = content[bundle + "/uarf-ebpf"]
-        require(obj[:6] == b"\x7fELF\x02\x01" and
-                int.from_bytes(obj[18:20], "little") == 247, "invalid eBPF object")
+        require(hashlib.sha256(obj).hexdigest() == ELF_SHA256,
+                f"eBPF ABI v{ABI_VERSION} SHA-256 mismatch")
     files = []
     for filename in names:
         path = directory / filename
@@ -116,7 +118,8 @@ def package(directory, target, version, ebpf, verify):
                 require(payload[dest] == content[bundle + "/" + name], f"content mismatch {dest}")
         files.append(item)
     doc = dict(schema_version=1, producer="ua2f-rs", commit=revision(), target=target,
-               package="uarf", version=version, endianness="little", abi=2 if ebpf else None,
+               package="uarf", version=version, endianness="little", abi=ABI_VERSION if ebpf else None,
+               ebpf_maps=MAPS if ebpf else None, ebpf_layout=LAYOUT if ebpf else None,
                features=["nfqueue"] + (["tc"] if ebpf else []),
                core_sha256=installed["usr/bin/uarf-core"]["sha256"],
                packaged_elf_sha256=installed["usr/lib/uarf/uarf-ebpf"]["sha256"] if ebpf else None,

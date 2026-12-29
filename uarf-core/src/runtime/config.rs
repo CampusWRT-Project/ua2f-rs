@@ -42,6 +42,7 @@ pub fn parse_args() -> io::Result<Config> {
             "{}",
             serde_json::json!({"schema_version":1,"producer":"ua2f-rs","budget_version":1,
             "receipt_version":1,"stats_version":2,"ebpf":cfg!(feature="ebpf"),
+            "ebpf_abi":cfg!(feature="ebpf").then_some(uarf_common::UARF_EBPF_ABI_VERSION),
             "flags":["-q","-n","--peer-queue-start","--peer-queues","--maxlen","--session-limit","--shard-cap","--rcvbuf-bytes","--reserve-kib","--role","--generation","--operation-id","--status-file","--stats-file","--preserve-mark-mask","--ecn-policy","--clear-ecn","--no-clear-ecn"]})
         );
         std::process::exit(0);
