@@ -38,10 +38,17 @@ fn build_ebpf(profile: Profile) -> Result<(), String> {
         return Err("uarf-ebpf/Cargo.toml not found".to_string());
     }
     let toolchain = env::var("EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2025-12-01".to_string());
+    // Resolve relative overrides before switching the child to the eBPF crate.
+    let target_dir = match env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => env::current_dir().map_err(|e| e.to_string())?.join(dir),
+        None => ebpf_dir.join("target"),
+    };
     let mut cmd = Command::new("cargo");
+    cmd.env("CARGO_TARGET_DIR", &target_dir);
     cmd.current_dir(&ebpf_dir).args([
         &format!("+{toolchain}"),
         "build",
+        "--locked",
         "--target=bpfel-unknown-none",
         "-Z",
         "build-std=core",
@@ -51,9 +58,12 @@ fn build_ebpf(profile: Profile) -> Result<(), String> {
     }
     run(&mut cmd)?;
     if profile == Profile::Release {
-        let built = ebpf_dir.join("target/bpfel-unknown-none/release/uarf-ebpf");
+        let built = target_dir.join("bpfel-unknown-none/release/uarf-ebpf");
         let openwrt_ebpf_dir = root.join("openwrt/uarf/files");
-        if built.exists() && openwrt_ebpf_dir.exists() {
+        if !built.is_file() {
+            return Err(format!("missing built eBPF object: {}", built.display()));
+        }
+        if openwrt_ebpf_dir.exists() {
             std::fs::copy(&built, openwrt_ebpf_dir.join("uarf-ebpf"))
                 .map_err(|e| format!("failed to sync openwrt/uarf/files/uarf-ebpf: {e}"))?;
         }
@@ -80,7 +90,7 @@ fn build_core(profile: Profile, target: Option<&str>, ebpf: Ebpf) -> Result<(), 
         cmd.arg(format!("+{toolchain}"));
     }
 
-    cmd.args(["build", "-p", "uarf-core"]);
+    cmd.args(["build", "--locked", "-p", "uarf-core"]);
     if profile == Profile::Release {
         cmd.arg("--release");
     }

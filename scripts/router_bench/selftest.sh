@@ -154,6 +154,28 @@ print(f"    OK [{label}]: {d['req_per_sec']:.1f} req/s | {d['mbps']:.2f} Mbps | 
 PY_CHECK
 }
 
+# Assert both boundaries on live server counters, including a nonempty warmup.
+python3 - "$BENCH_CLI" "$PORT1" <<'PY_WINDOW'
+import json
+import subprocess
+import sys
+from urllib.request import urlopen
+
+cli, port = sys.argv[1:]
+cmd = [cli, "--mode", "keepalive", "--host", "127.0.0.1", "--port", port,
+       "--warmup", "31", "--requests", "43", "--concurrency", "4", "--json", "--sync-window"]
+with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+    for phase, expected in (("ready", 0), ("done", 43)):
+        assert proc.stdout.readline().strip() == phase
+        with urlopen(f"http://127.0.0.1:{port}/__stats", timeout=3) as response:
+            assert json.load(response)["total"] == expected
+        proc.stdin.write("continue\n")
+        proc.stdin.flush()
+    assert json.loads(proc.stdout.readline())["ok"] == 43
+    assert proc.wait(timeout=3) == 0
+print("    OK: synced window starts after 31 warmups and ends after 43 timed requests")
+PY_WINDOW
+
 run_cli_check "keepalive-1k"  4000 4096000  --mode keepalive --path /1k  --concurrency 128 --warmup 500 --requests 4000
 run_cli_check "keepalive-64k" 400  26214400 --mode keepalive --path /64k --concurrency 64  --warmup 50  --requests 400
 run_cli_check "cps"           400  102400   --mode cps       --path /cps --concurrency 32  --warmup 50  --requests 400
@@ -206,10 +228,11 @@ raw_dir.mkdir()
             "cli": {"req_per_sec": 26211.0, "mbps": 272.17, "errors": 0, "concurrency": 32,
                     "latency_ms": {"avg": 4.8, "p50": 4.7, "p95": 5.5, "p99": 6.1},
                     "server_stats": {"enabled": True, "total": 50000, "rewritten_f": 50000, "leaked": 0, "ua_rewrite_pct": 100.0}},
+            "queues": {"10010": {"packets": 5123, "dropped": 2, "user_dropped": 1}},
             "cpu": cpu
         }
     },
-    "iperf3": {"skipped": False, "mbps": 941.0, "conntrack_offload_peak": 5},
+    "iperf3": {"skipped": False, "mbps": 941.0, "conntrack_offload_peak": 5, "software_offload": {"peak": 3}, "hardware_offload": {"peak": 2}},
     "logs": parsed
 }), encoding="utf-8")
 
@@ -218,6 +241,7 @@ md_out = tmp / "report.md"
 subprocess.check_call(["python3", render_py, "render", "--raw-dir", str(raw_dir), "--json-out", str(json_out), "--md-out", str(md_out)])
 assert json_out.exists() and md_out.exists()
 md_text = md_out.read_text(encoding="utf-8")
+assert "10010 → 5123 / 2 / 1" in md_text and "| 3 / 2 |" in md_text
 assert "26,211.0" in md_text and "11.42 s" in md_text and "941.00 Mbps" in md_text
 assert "1 KiB Keep-Alive (32c)" in md_text and "(128c)" not in md_text
 assert "bypass_intranet=1" not in md_text and "启动至挂载观测耗时" in md_text

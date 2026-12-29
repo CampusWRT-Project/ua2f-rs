@@ -84,6 +84,7 @@ assert_rejects_start_and_reload() {
 setup_sandbox() {
 	SANDBOX="$TMP_ROOT/$1"
 	mkdir -p "$SANDBOX/sys/class/net" "$SANDBOX/proc" "$SANDBOX/run"
+	UARF_CG_ACTIVE_FILE="$SANDBOX/active_mode"
 	UARF_RUNTIME_NFT="$SANDBOX/run/uarf.nft"
 	UARF_FW4_PATCHED_FLAG="$SANDBOX/run/uarf.fw4_patched"
 	UARF_SYSFS_NET="$SANDBOX/sys/class/net"
@@ -112,6 +113,8 @@ setup_sandbox() {
 	echo "10" > "$FW4_NEXT_HANDLE_FILE"
 
 	MOCK_FW4_PRESENT=1
+	MOCK_FW4_RELOAD_FAIL=0
+	MOCK_FW4_RESTORE_FAIL=0
 	MOCK_FW4_FT_PRESENT=1
 	MOCK_FW4_DEFAULT_OFFLOAD=1
 	MOCK_BRIDGE_FW4_OFFLOAD=0
@@ -178,6 +181,7 @@ logger() {
 fw4() {
 	if [ "${1:-}" = "reload" ]; then
 		printf 'fw4 reload\n' >> "$NFT_LOG"
+		[ "$MOCK_FW4_RELOAD_FAIL" -eq 0 ] || return 1
 		reset_fw4_chain
 		return 0
 	fi
@@ -203,6 +207,12 @@ tc() {
 nft() {
 	printf 'nft %s\n' "$*" >> "$NFT_LOG"
 
+	if [ "$*" = "list table inet uarf" ]; then
+		cat "$SANDBOX/loaded_uarf.nft" 2>/dev/null
+		return $?
+	fi
+	local check_only=0
+	if [ "$1" = -c ]; then check_only=1; shift; fi
 	if [ "${1:-}" = "list" ] && [ "${2:-}" = "flowtable" ] && [ "${3:-}" = "inet" ] && [ "${4:-}" = "fw4" ] && [ "${5:-}" = "ft" ]; then
 		[ "$MOCK_FW4_PRESENT" -eq 1 ] && [ "$MOCK_FW4_FT_PRESENT" -eq 1 ]
 		return $?
@@ -271,7 +281,23 @@ nft() {
 		local src="${2:-}"
 		local content_file="$SANDBOX/nft_input.tmp"
 		if [ "$src" = "-" ]; then
-			cat > "$content_file"
+			[ "$MOCK_FW4_RESTORE_FAIL" = 0 ] || return 1
+			while IFS= read -r line; do
+				case "$line" in
+					"delete rule inet fw4 forward handle "*)
+						awk -v h="${line##* }" '$NF != h' "$FW4_CHAIN" > "$FW4_CHAIN.new"
+						mv "$FW4_CHAIN.new" "$FW4_CHAIN"
+						;;
+					"insert rule inet fw4 forward "*)
+						printf '%s # handle 99\n' "${line#insert rule inet fw4 forward }" >> "$FW4_CHAIN"
+						;;
+					"insert rule bridge fw4 flow_offload "*)
+						printf '%s # handle 98\n' "${line#insert rule bridge fw4 flow_offload }" >> "$BRIDGE_FW4_CHAIN"
+						;;
+					*) fail "unexpected fw4 restore command $line" ;;
+				esac
+			done
+			return 0
 		else
 			cp "$src" "$content_file"
 		fi
@@ -287,6 +313,7 @@ nft() {
 			echo "Error: Could not process rule: No such file or directory pppoe-wan" >&2
 			return 1
 		fi
+		[ "$check_only" = 0 ] || return 0
 		cp "$content_file" "$SANDBOX/loaded_uarf.nft"
 		return 0
 	fi
@@ -407,6 +434,27 @@ stop_service
 [ ! -e "$SANDBOX/loaded_uarf.nft" ] || fail "explicit stop must clean up"
 unset -f start stop
 
+(
+	setup_sandbox "managed_restart"
+	mkdir -p "$UARF_PROC_DIR/4545"
+	echo uarf-core > "$UARF_PROC_DIR/4545/comm"
+	printf 'uarf-core\000--stats-file\000/tmp/campusguard/uarf_stats_pc.json\000' > "$UARF_PROC_DIR/4545/cmdline"
+	assert_eq "$(list_uarf_core_pids)" "" "managed PID excluded even without marker"
+	touch "$UARF_CG_ACTIVE_FILE"
+	list_uarf_core_pids() { touch "$SANDBOX/pid-scan"; }
+	wait_old_core_exit() { fail "managed restart waited for a PID"; }
+	stop() { fail "managed restart stopped a service"; }
+	start() { fail "managed restart started a service"; }
+	for UCI_enabled in 0 1; do
+		restart
+		reload_service
+	done
+	[ ! -e "$SANDBOX/pid-scan" ] || fail "managed restart collected PIDs"
+	[ ! -s "$NFT_LOG" ] || fail "managed restart touched nft"
+	[ ! -e "$SANDBOX/loaded_uarf.nft" ] || fail "duplicate inet uarf"
+	[ ! -s "$LOG_FILE" ] || fail "unexpected timeout on managed restart"
+)
+
 # Real procd stop is asynchronous. A replacement must not start until every
 # captured old PID disappears, and a stuck owner must leave dispatch in place.
 (
@@ -441,7 +489,7 @@ for disabled_option in enabled handle_fw; do
 		start() { start_service; }
 		restart
 		[ ! -e "$UARF_RUNTIME_NFT" ] || fail "$disabled_option=0 restart retained managed rules"
-		assert_contains "$(cat "$FW4_CHAIN")" 'flow offload @ft' "disabled restart restores fw4"
+		assert_contains "$(cat "$FW4_CHAIN")" 'flow add @ft' "disabled restart restores fw4"
 	)
 done
 
@@ -451,6 +499,7 @@ done
 	setup_sandbox "concurrent_nft_inputs"
 	disable_fw4_offload() { :; }
 	nft() {
+		[ "$1" != -c ] || return 0
 		[ "$1" = -f ] || return 1
 		[ "$2" != "$UARF_RUNTIME_NFT" ] || fail "nft opened shared runtime path"
 		: > "$SANDBOX/ready-$q_spec"
@@ -584,11 +633,11 @@ reload_fw
 assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flowtable ft" "none mode omits flowtable"
 [ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG preserved across reload_fw -> none"
 
-# stop_service -> cleanup_firewall restores fw4 via fw4 reload and clears flag
+# stop_service -> cleanup_firewall restores fw4 via scoped restore and clears flag
 stop_service
 [ ! -e "$UARF_FW4_PATCHED_FLAG" ] || fail "cleanup_firewall must remove FW4_PATCHED_FLAG"
 [ ! -e "$UARF_RUNTIME_NFT" ] || fail "cleanup_firewall must remove RUNTIME_NFT"
-assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "cleanup_firewall restored fw4 default offload rule"
+assert_contains "$(cat "$FW4_CHAIN")" "flow add @ft" "cleanup_firewall restored fw4 default offload rule"
 
 # Fresh start in 'none' mode when fw4 has active unconditional offload must delete fw4 offload rule
 setup_sandbox "fresh_none"
@@ -918,8 +967,8 @@ assert_not_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "killed reconcil
 
 # --- Test 11: patch_fw4_flowtable removes every matching unconditional fw4 offload handle ---
 setup_sandbox "fw4_multi_offload"
-printf 'meta l4proto udp flow offload @ft # handle 11\n' >> "$FW4_CHAIN"
-printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
+printf 'meta l4proto { tcp, udp } flow offload @ft comment "!fw4: Flow offloading" # handle 11\n' >> "$FW4_CHAIN"
+printf 'meta l4proto { tcp, udp } flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
 echo "13" > "$FW4_NEXT_HANDLE_FILE"
 setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "removed every unconditional fw4 offload handle"
@@ -940,8 +989,8 @@ assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload 
 
 # Multiple unconditional fw4 offload handles must also roll back safely when deletion fails
 setup_sandbox "fw4_multi_delete_fail"
-printf 'meta l4proto udp flow offload @ft # handle 11\n' >> "$FW4_CHAIN"
-printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
+printf 'meta l4proto { tcp, udp } flow offload @ft comment "!fw4: Flow offloading" # handle 11\n' >> "$FW4_CHAIN"
+printf 'meta l4proto { tcp, udp } flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
 echo "13" > "$FW4_NEXT_HANDLE_FILE"
 MOCK_NFT_DELETE_FAIL=1
 if setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"; then
@@ -961,6 +1010,44 @@ for mode in none software; do
 		fail "$mode must reject failed fw4 disable"
 	fi
 done
+
+setup_sandbox "foreign_rules"
+MOCK_BRIDGE_FW4_OFFLOAD=1
+reset_fw4_chain
+printf '%s\n' 'tcp dport 443 flow offload @ft # handle 88' 'flow add @ft comment "foreign uarf-ft" # handle 89' >> "$FW4_CHAIN"
+printf '%s\n' 'tcp dport 1234 flow add @fb # handle 90' >> "$BRIDGE_FW4_CHAIN"
+start_service
+UCI_flow_offload=none
+reload_fw
+assert_contains "$(cat "$FW4_CHAIN")" "handle 88" "qualified foreign offload preserved"
+assert_contains "$(cat "$FW4_CHAIN")" "handle 89" "foreign comment preserved"
+assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" "handle 90" "foreign bridge rule preserved"
+MOCK_FW4_RESTORE_FAIL=1
+if stop_service; then fail "restore failure hidden"; fi
+[ -f "$FW4_PATCHED_FLAG" ] || fail "failed restore lost retry state"
+MOCK_FW4_RESTORE_FAIL=0
+stop_service
+[ ! -e "$FW4_PATCHED_FLAG" ] || fail "retry did not clear restore flag"
+
+assert_contains "$(cat "$FW4_CHAIN")" "handle 88" "stop preserves foreign offload"
+assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" "handle 90" "stop preserves foreign bridge offload"
+assert_not_contains "$(cat "$NFT_LOG")" "fw4 reload" "scoped cleanup avoids global reload"
+setup_sandbox "legacy_restore"
+touch "$FW4_PATCHED_FLAG"
+MOCK_FW4_RELOAD_FAIL=1
+if stop_service; then fail "legacy reload error hidden"; fi
+[ -f "$FW4_PATCHED_FLAG" ] || fail "legacy restore flag lost"
+
+setup_sandbox "foreign_table"
+echo 'table inet uarf { }' > "$SANDBOX/loaded_uarf.nft"
+if start_service || stop_service; then fail "unowned table accepted"; fi
+assert_eq "$(cat "$SANDBOX/loaded_uarf.nft")" 'table inet uarf { }' "foreign table preserved"
+
+setup_sandbox "preflight_before_shared"
+MOCK_NFT_ALL_FAIL=1
+if start_service; then fail "invalid private rules accepted"; fi
+assert_not_contains "$(cat "$NFT_LOG")" 'nft insert' "no shared insert before validation"
+assert_not_contains "$(cat "$NFT_LOG")" 'nft delete' "no shared delete before validation"
 
 # --- Test 13: block_quic excludes UDP/443 from both fw4 and own flowtable offload ---
 setup_sandbox "block_quic_fw4_offload"
@@ -1430,6 +1517,6 @@ start_service
 assert_not_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "bridge fw4 flow_offload removed to protect IPv6 NFQUEUE"
 [ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "bridge fw4 patch must set fw4_patched flag"
 stop_service
-assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "stop restores bridge fw4 flow_offload via fw4 reload"
+assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "stop restores bridge fw4 flow_offload via scoped restore"
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"

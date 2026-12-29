@@ -1304,9 +1304,7 @@ fn ua_running_to_payload_end_aborts_split_without_committing_budget() {
 
     for request in cases {
         let mut session = crate::cache::Session::default();
-        let stream = session
-            .http
-            .get_or_insert_with(crate::tcp_stream::TcpStream::new);
+        let stream = session.http_stream();
         let mut spans = SmallVec::new();
         assert_eq!(
             stream.feed_segment(0, request, &mut spans).unwrap(),

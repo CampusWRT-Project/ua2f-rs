@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Automated 3-netns E2E verification suite for uarf (TC-01 through TC-05 + RSS check)."""
+import argparse
+import json
 import os
+from pathlib import Path
 import re
-import tempfile
 import subprocess
-import sys
+import tempfile
 import time
 
 
@@ -268,17 +270,76 @@ def check_rss(pid: int) -> int:
     raise AssertionError("missing VmRSS measurement")
 
 
+def tc_attached(proc: Path, ifindex: int) -> bool:
+    """Require a live link or a legacy ingress filter owned by this process."""
+    programs = set()
+    for fd in (proc / "fdinfo").iterdir():
+        try:
+            fields = dict(re.findall(r"^(\w+):\s*(\S+)", fd.read_text(), re.M))
+        except FileNotFoundError:
+            continue
+        if (fields.get("link_type") == "tcx" and fields.get("ifindex") == str(ifindex)
+                and fields.get("attach_type") in ("46", "tcx_ingress")):
+            return True
+        if "prog_id" in fields:
+            programs.add(fields["prog_id"])
+    filters = run_ns("ns_router", ["tc", "filter", "show", "dev", "lan0", "ingress"])
+    for line in filters.stdout.splitlines():
+        match = re.search(r"\bid (\d+)\b", line)
+        if match and match[1] in programs and re.search(r"\b(uarf_tc_fastpat[h]?|uarf-ebpf)\b", line):
+            return True
+    return False
+
+
+def require_stage2(pid: int, stats: str, obj: str) -> None:
+    """Reject load fallback, stale snapshots and unrelated classifiers."""
+    proc = Path("/proc") / str(pid)
+    for _ in range(100):
+        if not proc.is_dir():
+            raise RuntimeError(f"Stage 2 process {pid} exited")
+        if Path(stats).is_file():
+            snapshot = json.loads(Path(stats).read_text())
+            if snapshot.get("pid") == pid:
+                break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError(f"no current Stage 2 snapshot for PID {pid}")
+    ebpf = snapshot.get("ebpf", {})
+    if (snapshot.get("state") != "running" or snapshot.get("ebpf_direction") != "ingress"
+            or ebpf.get("attached") is not True or ebpf.get("iface") != "lan0"):
+        raise RuntimeError(f"Stage 2 did not attach on lan0 ingress: {ebpf}")
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    if (b"--ebpf", os.fsencode(obj)) not in zip(args, args[1:]):
+        raise RuntimeError("Stage 2 process did not receive the specified ELF")
+    device = run_ns("ns_router", ["ip", "-j", "link", "show", "dev", "lan0"])
+    if not tc_attached(proc, json.loads(device.stdout)[0]["ifindex"]):
+        raise RuntimeError("no active Stage 2 TC attachment on lan0 ingress")
+    print(f"[PASS] Stage 2 attached on lan0 ingress by PID {pid}")
+
+
 def main() -> None:
     """Runs all five network cases and the optional memory check."""
-    wait_lab("--bypass" in sys.argv)
-    if sys.argv[1:] in (["--bypass"], ["--ready"]):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("pid", nargs="?", type=int)
+    parser.add_argument("--ready", action="store_true")
+    parser.add_argument("--bypass", action="store_true")
+    parser.add_argument("--stage2", nargs=2, metavar=("STATS", "ELF"))
+    args = parser.parse_args()
+    uarf_pid = args.pid
+    if args.stage2:
+        if not uarf_pid:
+            parser.error("--stage2 requires a PID")
+        require_stage2(uarf_pid, *args.stage2)
+    wait_lab(args.bypass)
+    if args.bypass or args.ready:
         return
-    uarf_pid = int(sys.argv[1]) if len(sys.argv) > 1 else None
     tc01_single_http()
     tc02_keepalive()
     tc03_split_tcp_segments()
     tc04_non_http_offload()
     tc05_connection_close()
+    if args.stage2:
+        require_stage2(uarf_pid, *args.stage2)
     if uarf_pid:
         check_rss(uarf_pid)
     print("\nALL E2E TESTS (TC-01 .. TC-05) PASSED!")

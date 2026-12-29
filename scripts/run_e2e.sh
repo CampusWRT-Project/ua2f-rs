@@ -6,6 +6,7 @@ readonly ROOT
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/uarf-core"
 LOG_DIR="$(mktemp -d)"
 export TMPDIR="$LOG_DIR"
+export UARF_LAB_OWNER_DIR="$LOG_DIR/owned-netns"
 SRV_PID=""
 UARF_PID=""
 
@@ -18,12 +19,13 @@ cleanup() {
     kill -TERM "$SRV_PID" 2>/dev/null || true
     wait "$SRV_PID" 2>/dev/null || true
   fi
-  bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
+  if [[ -d "$UARF_LAB_OWNER_DIR" ]]; then
+    bash "$ROOT/scripts/lab_netns.sh" down || exit 1
+  fi
   rm -rf "$LOG_DIR"
 }
 trap cleanup EXIT
 
-bash "$ROOT/scripts/lab_netns.sh" down >/dev/null 2>&1 || true
 bash "$ROOT/scripts/lab_netns.sh" up
 ip netns exec ns_router nft -f "$ROOT/scripts/lab_nftables.nft"
 

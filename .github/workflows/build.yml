@@ -56,8 +56,8 @@ jobs:
 
       - name: Run workspace unit tests
         run: |
-          cargo test --workspace
-          cargo test -p uarf-core --no-default-features
+          cargo test --locked --workspace
+          cargo test --locked -p uarf-core --no-default-features
 
       - name: Test OpenWrt init and release packaging scripts
         run: |
@@ -69,6 +69,7 @@ jobs:
           cargo test --locked --manifest-path scripts/router_bench/bench_cli/Cargo.toml
           cargo test --locked --manifest-path scripts/router_bench/bench_srv/Cargo.toml
           python3 scripts/verify_ebpf.py openwrt/uarf/files/uarf-ebpf
+          python3 scripts/test_verify_ebpf.py
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
         run: |
@@ -91,7 +92,7 @@ jobs:
           if [ -f openwrt/uarf/files/uarf-ebpf ]; then
             COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
           fi
-          cargo run -p xtask -- build-ebpf --release
+          cargo run --locked -p xtask -- build-ebpf --release
           file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
           if [ -n "$COMMITTED_SHA" ]; then
             BUILT_SHA="$(sha256sum uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf | awk '{print $1}')"
@@ -215,7 +216,7 @@ jobs:
           path: ebpf-out
 
       - name: Build uarf-core (${{ matrix.target }})
-        run: cargo run -p xtask -- build-core --release --target "${{ matrix.target }}"
+        run: cargo run --locked -p xtask -- build-core --release --target "${{ matrix.target }}"
 
       - name: Verify static ELF binary
         run: |

@@ -50,7 +50,7 @@ impl ConntrackDestroyListener {
                 self.fd.as_raw_fd(),
                 self.buf.as_mut_ptr() as *mut libc::c_void,
                 self.buf.len(),
-                0,
+                libc::MSG_TRUNC,
             )
         };
         if n < 0 {
@@ -64,6 +64,10 @@ impl ConntrackDestroyListener {
             return Err(err);
         }
         let total_len = n as usize;
+        if total_len > self.buf.len() {
+            // The tail may contain another destroy event. Never parse partial data.
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut offset = 0usize;
         while offset + 20 <= total_len {
             let nlmsg_len = u32::from_ne_bytes([
@@ -73,7 +77,7 @@ impl ConntrackDestroyListener {
                 self.buf[offset + 3],
             ]) as usize;
             if nlmsg_len < 20 || nlmsg_len > total_len - offset {
-                break;
+                return Err(io::ErrorKind::InvalidData.into());
             }
             let nlmsg_type = u16::from_ne_bytes([self.buf[offset + 4], self.buf[offset + 5]]);
             if nlmsg_type == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE) {
@@ -90,6 +94,29 @@ impl ConntrackDestroyListener {
             }
             offset += nlmsg_align(nlmsg_len);
         }
+        if offset < total_len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn truncated_destroy_datagram_is_reported_and_never_parsed() {
+        let (fd, peer) = UnixDatagram::pair().unwrap();
+        let mut listener = ConntrackDestroyListener {
+            fd: fd.into(),
+            buf: Box::new([0; 4096]),
+        };
+        peer.send(&[0; 4097]).unwrap();
+        let err = listener
+            .poll_destroyed(|_| panic!("partial event"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

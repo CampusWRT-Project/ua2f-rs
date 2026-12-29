@@ -12,10 +12,9 @@ use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_first_half,
     build_desync_reorder_second_half, choose_desync_split_point, is_intranet_dst, RawInjector,
 };
-use crate::netlink::{NfqPacketView, NfqSocket};
+use crate::netlink::{NfqPacketView, NfqSocket, QueueError};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, IpFamily, TCP_RST};
 use crate::stats_export::{UaSampleTable, MAX_UA_SAMPLE_LEN};
-use crate::tcp_stream::TcpStream;
 use crate::{
     compute_desired_connmark, resolve_verdict_after_reorder, split_connmark, MarkUpdate,
     ReorderStatus, RuntimeStats, SHUTDOWN,
@@ -32,11 +31,29 @@ pub(super) struct Worker {
 impl Worker {
     pub fn run(self, mut sock: NfqSocket) {
         let queue_num = self.queue_num;
+        let stats = Arc::clone(&self.stats);
         let mut process = self.packet_handler();
+        let mut receive_log = crate::RateLimit::default();
+        let mut verdict_log = crate::RateLimit::default();
         while !SHUTDOWN.load(Ordering::Relaxed) {
-            if let Err(e) = sock.recv_batch(&mut process) {
-                if !SHUTDOWN.load(Ordering::Relaxed) {
-                    eprintln!("[uarf-core q={queue_num}] recv error: {e}");
+            if let Err(err) = sock.recv_batch(&mut process, &stats) {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    break;
+                }
+                match err {
+                    QueueError::Receive(e) => {
+                        stats.receive_errors.fetch_add(1, Ordering::Relaxed);
+                        if receive_log.allow() {
+                            eprintln!("[uarf-core q={queue_num}] receive error: {e}");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    QueueError::Verdict(e) => {
+                        stats.verdict_errors.fetch_add(1, Ordering::Relaxed);
+                        if verdict_log.allow() {
+                            eprintln!("[uarf-core q={queue_num}] verdict delivery error: {e}");
+                        }
+                    }
                 }
             }
         }
@@ -52,7 +69,6 @@ impl Worker {
             stats,
             ua_samples,
         } = self;
-        let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
         let mut old_tmp = [0u8; 512];
         let mut new_tmp = [0u8; 512];
         let mut inject_buf = [0u8; 128];
@@ -80,6 +96,7 @@ impl Worker {
             None
         };
 
+        let mut packet_log = crate::RateLimit::default();
         move |buf, view| {
             stats.packets_seen.fetch_add(1, Ordering::Relaxed);
 
@@ -160,7 +177,7 @@ impl Worker {
                                                     .desync_injected
                                                     .fetch_add(1, Ordering::Relaxed);
                                             }
-                                            Err(e) if cfg.verbose => {
+                                            Err(e) if cfg.verbose && packet_log.allow() => {
                                                 eprintln!(
                                                     "[uarf-core q={queue_num}] desync inject failed: {e}"
                                                 );
@@ -206,12 +223,7 @@ impl Worker {
                 sessions.with_session(
                     conn_id,
                     || true,
-                    |session| {
-                        session
-                            .http
-                            .get_or_insert_with(TcpStream::new)
-                            .observe_syn(info.seq)
-                    },
+                    |session| session.http_stream().observe_syn(info.seq).then_some(()),
                 );
             }
             // Keep FIN history until conntrack destruction: data may still retransmit.
@@ -245,6 +257,9 @@ impl Worker {
             if cfg.no_ua && !desync_reorder_candidate {
                 return (false, None, modified_len);
             }
+            // Keep normal packets inline. Release unusually dense temporary
+            // span lists at the end of this callback, including on early returns.
+            let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
             let mut can_reorder = false;
             let mut offset = None;
             let verdict = sessions.with_session(
@@ -265,14 +280,14 @@ impl Worker {
                     if cfg.no_ua {
                         return Some(FlowVerdict::NeedMore);
                     }
-                    let stream = session.http.get_or_insert_with(TcpStream::new);
+                    let stream = session.http_stream();
                     let payload_seq = info.seq.wrapping_add(is_syn as u32);
                     offset = stream.sequence_offset(payload_seq);
                     stream.feed_segment(payload_seq, payload_slice, &mut spans)
                 },
             );
-            let Some(verdict) = verdict.flatten() else {
-                if cfg.verbose {
+            let Some(verdict) = verdict else {
+                if cfg.verbose && packet_log.allow() {
                     eprintln!("[uarf-core q={queue_num}] stream drop: ct={conn_id} seq={} len={} offset={offset:?}", info.seq, info.payload_len);
                 }
                 return (true, None, None);
@@ -375,12 +390,12 @@ impl Worker {
                                             conn_id,
                                             || false,
                                             |session| {
-                                                session.reorder.commit_desync_reorder(
+                                                Some(session.reorder.commit_desync_reorder(
                                                     info.seq,
                                                     info.payload_len,
                                                     cfg.pkt_cfg.desync_reorder_bytes,
                                                     cfg.pkt_cfg.desync_reorder_packets,
-                                                )
+                                                ))
                                             },
                                         );
                                         reorder = if remaining == Some(true) {
@@ -389,14 +404,14 @@ impl Worker {
                                             ReorderStatus::BudgetExhausted
                                         };
                                     }
-                                    Err(e) if cfg.verbose => {
+                                    Err(e) if cfg.verbose && packet_log.allow() => {
                                         eprintln!(
                                             "[uarf-core q={queue_num}] desync reorder first-half send failed: {e}"
                                         );
                                     }
                                     Err(_) => {}
                                 },
-                                Err(e) if cfg.verbose => {
+                                Err(e) if cfg.verbose && packet_log.allow() => {
                                     eprintln!(
                                         "[uarf-core q={queue_num}] desync reorder send failed: {e}"
                                     );

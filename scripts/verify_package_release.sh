@@ -105,8 +105,8 @@ case "$TARGET" in
     ;;
 esac
 
-BIN_PATH="${BIN_PATH:-$ROOT/target/$TARGET/release/uarf-core}"
-EBPF_PATH="${EBPF_PATH:-$ROOT/uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf}"
+BIN_PATH="${BIN_PATH:-${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/uarf-core}"
+EBPF_PATH="${EBPF_PATH:-${CARGO_TARGET_DIR:-$ROOT/uarf-ebpf/target}/bpfel-unknown-none/release/uarf-ebpf}"
 ASSETS="$ROOT/openwrt/uarf/files"
 
 assert_file() {
@@ -133,6 +133,7 @@ assert_file() {
   fi
 }
 
+# Keep extraction private and preserve recorded modes even for non-root callers.
 TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMP_WORK"' EXIT
 
@@ -145,7 +146,7 @@ if [ ! -f "$TARBALL" ]; then
 fi
 
 mkdir -p "$TMP_WORK/tarball"
-tar -xzf "$TARBALL" -C "$TMP_WORK/tarball"
+tar --same-permissions -xzf "$TARBALL" -C "$TMP_WORK/tarball"
 
 BUNDLE_ROOT="$TMP_WORK/tarball/$BUNDLE_NAME"
 assert_file "$BUNDLE_ROOT/uarf-core" "755" "$BIN_PATH"
@@ -183,14 +184,17 @@ for arch in "${OPKG_ARCHS[@]}"; do
 
   IPK_WORK="$TMP_WORK/ipk-${arch}"
   mkdir -p "$IPK_WORK/outer" "$IPK_WORK/control" "$IPK_WORK/data"
-  tar -xzf "$IPK" -C "$IPK_WORK/outer"
+  tar --same-permissions -xzf "$IPK" -C "$IPK_WORK/outer"
 
+  for member in debian-binary control.tar.gz data.tar.gz; do
+    assert_file "$IPK_WORK/outer/$member" "644"
+  done
   if [ "$(cat "$IPK_WORK/outer/debian-binary")" != "2.0" ]; then
     echo "Error: invalid debian-binary in $IPK" >&2
     exit 1
   fi
 
-  tar -xzf "$IPK_WORK/outer/control.tar.gz" -C "$IPK_WORK/control"
+  tar --same-permissions -xzf "$IPK_WORK/outer/control.tar.gz" -C "$IPK_WORK/control"
   assert_file "$IPK_WORK/control/control" "644"
   assert_file "$IPK_WORK/control/conffiles" "644"
   assert_file "$IPK_WORK/control/postinst" "755"
@@ -219,7 +223,7 @@ for arch in "${OPKG_ARCHS[@]}"; do
     exit 1
   }
 
-  tar -xzf "$IPK_WORK/outer/data.tar.gz" -C "$IPK_WORK/data"
+  tar --same-permissions -xzf "$IPK_WORK/outer/data.tar.gz" -C "$IPK_WORK/data"
   assert_file "$IPK_WORK/data/usr/bin/uarf-core" "755" "$BIN_PATH"
   assert_file "$IPK_WORK/data/etc/init.d/uarf" "755" "$ASSETS/uarf.init"
   assert_file "$IPK_WORK/data/etc/hotplug.d/iface/95-uarf" "755" "$ASSETS/95-uarf.hotplug"

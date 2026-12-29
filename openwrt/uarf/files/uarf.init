@@ -59,7 +59,19 @@ iface_ifindex() {
 	printf '%s\n' "$ifindex"
 }
 
-# List all live uarf-core PIDs. Used to remember the previous daemon
+# Guard processes can survive a standalone reload or a transition between modes.
+standalone_core() {
+	[ "$(cat "$1/comm" 2>/dev/null)" = "uarf-core" ] || return 1
+	if [ -e "$1/cmdline" ]; then
+		[ -r "$1/cmdline" ] || return 1
+		if tr '\000' '\n' < "$1/cmdline" | grep -Fq '/tmp/campusguard/'; then
+			return 1
+		fi
+	fi
+	return 0
+}
+
+# List only standalone uarf-core PIDs. Used to remember the previous daemon
 # generation during a hot restart so its TCX/tc attachment is never mistaken
 # for the new instance's attachment.
 list_uarf_core_pids() {
@@ -69,7 +81,7 @@ list_uarf_core_pids() {
 	[ -d "$proc_root" ] || return 0
 	for comm in "$proc_root"/[0-9]*/comm; do
 		[ -r "$comm" ] || continue
-		[ "$(cat "$comm" 2>/dev/null)" = "uarf-core" ] || continue
+		standalone_core "${comm%/comm}" || continue
 		pid="${comm%/comm}"
 		pid="${pid##*/}"
 		is_uint "$pid" || continue
@@ -98,7 +110,7 @@ ebpf_tcx_link_attached() {
 
 	for comm in "$proc_root"/[0-9]*/comm; do
 		[ -r "$comm" ] || continue
-		[ "$(cat "$comm" 2>/dev/null)" = "uarf-core" ] || continue
+		standalone_core "${comm%/comm}" || continue
 		pid="${comm%/comm}"
 		pid="${pid##*/}"
 		skip=0
@@ -277,18 +289,83 @@ reload_fw4() {
 	if [ -x "$fw_init" ]; then
 		"$fw_init" reload >/dev/null 2>&1 && return 0
 	fi
-	return 0
+	log_msg err "failed to restore fw4 offload rules; retaining recovery flag"
+	return 1
 }
 
-remove_uarf_fw4_rules() {
-	local handles h deleted=0
-	handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-ft/ {print $NF}')"
-	for h in $handles; do
-		if nft delete rule inet fw4 forward handle "$h" 2>/dev/null; then
-			deleted=1
-		fi
+# Match the complete owner tag or the stock fw4 expression. A foreign rule
+# can reference the same flowtable or mention uarf-ft in an unrelated comment.
+offload_handles() {
+	local rules
+	rules="$(nft -a list chain "$2" fw4 "$3" 2>/dev/null)" || return 1
+	printf '%s\n' "$rules" | awk -v kind="$1" '
+		/ # handle [0-9]+$/ {
+			h = $NF
+			sub(/^[ \t]+/, "")
+			sub(/[ \t]+# handle [0-9]+$/, "")
+			if (kind == "owned" && /flow (add|offload) @ft .*comment "!uarf-ft: offload (inspected non-HTTP flows|HTTPS|UDP)"$/) print h
+			sub(/ comment "!fw4: [^"]*"$/, "")
+			if (kind == "default" && /^meta l4proto \{ tcp, udp \} flow (add|offload) @ft$/) print h
+			if (kind == "bridge" && /^meta ibrname "[a-zA-Z0-9._@-]+" meta l4proto \{ tcp, udp \} flow (add|offload) @fb$/) {
+				gsub(/"/, "", $3)
+				print h, $3
+			}
+		}'
+}
+
+# Record only the stock rules we suspend. Never replay arbitrary nft text
+# from a state file, or reload all of fw4 over another service's live rules.
+remember_fw4() {
+	local key="$1"
+	if [ ! -s "$FW4_PATCHED_FLAG" ]; then
+		printf '%s\n' 'uarf-fw4-v1' > "$FW4_PATCHED_FLAG" || return 1
+	fi
+	[ -n "$key" ] || return 0
+	grep -Fqx "$key" "$FW4_PATCHED_FLAG" || printf '%s\n' "$key" >> "$FW4_PATCHED_FLAG"
+}
+
+write_fw4_restore() {
+	local h owned defaults bridges key dev
+	owned="$(offload_handles owned inet forward)" || return 1
+	defaults="$(offload_handles default inet forward)" || return 1
+	for h in $owned; do
+		echo "delete rule inet fw4 forward handle $h"
 	done
-	[ "$deleted" -eq 1 ]
+	while read -r key dev; do
+		case "$key" in
+			uarf-fw4-v1) ;;
+			inet)
+				# A direct fw4 reload may already have restored its rule.
+				if [ -z "$defaults" ] && nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+					echo 'insert rule inet fw4 forward meta l4proto { tcp, udp } flow add @ft'
+				fi
+				;;
+			bridge)
+				is_valid_iface "$dev" || return 1
+				bridges="$(offload_handles bridge bridge flow_offload)" || return 1
+				if ! printf '%s\n' "$bridges" | awk -v dev="$dev" '$2 == dev { found=1 } END {exit !found}'; then
+					echo "insert rule bridge fw4 flow_offload meta ibrname \"$dev\" meta l4proto { tcp, udp } flow add @fb"
+				fi
+				;;
+			*) return 1 ;;
+		esac
+	done < "$FW4_PATCHED_FLAG"
+}
+
+restore_fw4() {
+	local batch
+	[ -f "$FW4_PATCHED_FLAG" ] || return 0
+	if [ ! -s "$FW4_PATCHED_FLAG" ]; then
+		# Older installations left only an empty marker.
+		reload_fw4 || return 1
+	else
+		batch="$(write_fw4_restore)" || return 1
+		if [ -n "$batch" ] && ! printf '%s\n' "$batch" | nft -f -; then
+			log_msg err "failed to restore fw4 offload rules; retaining recovery flag"
+			return 1
+		fi
+	fi
+	rm -f "$FW4_PATCHED_FLAG"
 }
 
 patch_fw4_flowtable() {
@@ -296,14 +373,15 @@ patch_fw4_flowtable() {
 	local block_quic="${2:-0}"
 
 	if ! nft list flowtable inet fw4 ft >/dev/null 2>&1; then
-		rm -f "$FW4_PATCHED_FLAG"
 		return 1
 	fi
 
 	# Snapshot existing uarf handles and every fw4 unconditional offload rule before inserting replacements
 	local old_handles fw4_handles h insert_ok=1
-	old_handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-ft/ {print $NF}')"
-	fw4_handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/flow (add|offload) @ft/ && !/uarf-ft/ {print $NF}')"
+	old_handles="$(offload_handles owned inet forward)" || return 2
+	fw4_handles="$(offload_handles default inet forward)" || return 2
+	remember_fw4 "" || return 2
+	if [ -n "$fw4_handles" ]; then remember_fw4 inet || return 2; fi
 
 	# Insert Connmark-gated offload rules at the top of inet fw4 forward before deleting any $fw4_handles
 	nft insert rule inet fw4 forward meta l4proto tcp ct state established ct mark \& 0x000fffff == 43 flow add @ft counter comment '"!uarf-ft: offload inspected non-HTTP flows"' 2>/dev/null || insert_ok=0
@@ -319,24 +397,15 @@ patch_fw4_flowtable() {
 	fi
 
 	if [ "$insert_ok" -ne 1 ]; then
-		remove_uarf_fw4_rules || true
-		rm -f "$FW4_PATCHED_FLAG"
-		reload_fw4
-		log_msg warn "failed to insert connmark-gated rules into inet fw4 forward; reloaded fw4"
+		restore_fw4 || return 2
+		log_msg warn "failed to insert connmark-gated rules into inet fw4 forward; restored fw4 rules"
 		return 1
 	fi
 
-	touch "$FW4_PATCHED_FLAG"
-
-	for h in $old_handles; do
-		nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
-	done
-	for h in $fw4_handles; do
+	for h in $old_handles $fw4_handles; do
 		if ! nft delete rule inet fw4 forward handle "$h" 2>/dev/null; then
 			log_msg err "failed to delete fw4 default flow offload rule (handle ${h}); rolling back uarf fw4 patch"
-			remove_uarf_fw4_rules || true
-			rm -f "$FW4_PATCHED_FLAG"
-			reload_fw4
+			restore_fw4 || return 2
 			return 1
 		fi
 	done
@@ -345,31 +414,19 @@ patch_fw4_flowtable() {
 }
 
 disable_fw4_offload() {
-	if ! nft list chain inet fw4 forward >/dev/null 2>&1; then
-		rm -f "$FW4_PATCHED_FLAG"
-		return 0
-	fi
-
-	local fw4_handle fw4_handles changed=0
-	if remove_uarf_fw4_rules; then
-		changed=1
-	fi
-
-	fw4_handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/flow (add|offload) @ft/ && !/uarf-ft/ {print $NF}')"
-	for fw4_handle in $fw4_handles; do
-		if nft delete rule inet fw4 forward handle "$fw4_handle" 2>/dev/null; then
-			changed=1
-		else
-			touch "$FW4_PATCHED_FLAG"
-			log_msg err "cannot disable fw4 offload (handle ${fw4_handle}); refusing unsafe firewall setup"
+	nft list chain inet fw4 forward >/dev/null 2>&1 || return 0
+	local h owned defaults
+	owned="$(offload_handles owned inet forward)" || return 1
+	defaults="$(offload_handles default inet forward)" || return 1
+	[ -n "$owned$defaults" ] || return 0
+	remember_fw4 "" || return 1
+	if [ -n "$defaults" ]; then remember_fw4 inet || return 1; fi
+	for h in $owned $defaults; do
+		if ! nft delete rule inet fw4 forward handle "$h" 2>/dev/null; then
+			log_msg err "cannot disable fw4 offload (handle ${h}); refusing unsafe firewall setup"
 			return 1
 		fi
 	done
-
-	if [ "$changed" -eq 1 ] || [ -f "$FW4_PATCHED_FLAG" ]; then
-		touch "$FW4_PATCHED_FLAG"
-	fi
-	return 0
 }
 
 # ImmortalWrt fw4 creates `table bridge fw4` (`chain flow_offload`) when
@@ -379,36 +436,44 @@ disable_fw4_offload() {
 # bypass). Removing bridge `flow add/offload @fb` rules releases
 # `nf_conntrack_bridge` while preserving L3 LAN<->WAN `inet fw4` flowtable ft.
 disable_bridge_fw4_offload() {
-	local br_handles br_handle changed=0
-	br_handles="$(nft -a list chain bridge fw4 flow_offload 2>/dev/null | awk '/flow (add|offload) @/ {print $NF}')"
+	local br_handles br_handle dev
+	br_handles="$(offload_handles bridge bridge flow_offload)" || return 0
 	[ -n "$br_handles" ] || return 0
-
-	for br_handle in $br_handles; do
-		if nft delete rule bridge fw4 flow_offload handle "$br_handle" 2>/dev/null; then
-			changed=1
-		else
-			log_msg warn "failed to remove bridge fw4 flow_offload rule (handle ${br_handle}); IPv6 NFQUEUE on bridge may be disrupted"
+	while read -r br_handle dev; do
+		is_valid_iface "$dev" || return 1
+		remember_fw4 "bridge $dev" || return 1
+		if ! nft delete rule bridge fw4 flow_offload handle "$br_handle" 2>/dev/null; then
+			log_msg err "failed to remove bridge fw4 flow_offload rule (handle ${br_handle})"
+			return 1
 		fi
-	done
-
-	if [ "$changed" -eq 1 ]; then
-		touch "$FW4_PATCHED_FLAG"
-		log_msg info "disabled bridge fw4 flow_offload to prevent nf_conntrack_bridge from dropping IPv6 NFQUEUE traffic"
-	fi
+	done <<EOF
+$br_handles
+EOF
 	return 0
 }
 
-cleanup_firewall() {
-	nft delete table inet uarf 2>/dev/null || true
-	rm -f "$RUNTIME_NFT"
-
-	if [ -f "$FW4_PATCHED_FLAG" ]; then
-		rm -f "$FW4_PATCHED_FLAG"
-		if nft list table inet fw4 >/dev/null 2>&1; then
-			remove_uarf_fw4_rules || true
-			reload_fw4
+# Never replace or delete an unrelated table that happens to share our name.
+check_private_table() {
+	local rules
+	if rules="$(nft list table inet uarf 2>/dev/null)"; then
+		if ! printf '%s\n' "$rules" | grep -Eq '^[[:space:]]*comment "!uarf: standalone dispatch";?[[:space:]]*$'; then
+			log_msg err "inet uarf exists without the standalone owner tag"
+			return 1
 		fi
+		private_present=1
+	else
+		private_present=0
 	fi
+}
+
+cleanup_firewall() {
+	local private_present=0
+	check_private_table || return 1
+	if [ "$private_present" = 1 ]; then
+		nft delete table inet uarf || return 1
+	fi
+	rm -f "$RUNTIME_NFT" || return 1
+	restore_fw4
 }
 
 write_runtime_nft() {
@@ -430,6 +495,7 @@ write_runtime_nft() {
 		echo "add table inet uarf"
 		echo "delete table inet uarf"
 		echo "table inet uarf {"
+		echo '  comment "!uarf: standalone dispatch";'
 		if [ "$use_own_ft" -eq 1 ]; then
 			echo "  flowtable ft {"
 			echo "    hook ingress priority 0;"
@@ -543,9 +609,25 @@ setup_firewall() (
 	local use_own_ft=0
 	local want_hw_flag=0
 
+	local q_spec="$q_start"
+	[ "$q_end" -gt "$q_start" ] && q_spec="${q_start}-${q_end}"
+
+	# Validate the mandatory private dispatch before mutating either shared
+	# chain. Hardware and software offload are optional and may fall back.
+	local private_present=0 nft_err=""
+	check_private_table || return 1
+	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
+	if ! nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1)"; then
+		log_msg err "failed to load uarf nftables ruleset during preflight: $nft_err"
+		return 1
+	fi
+
 	case "$flow_offload" in
 		auto|hardware)
-			if ! patch_fw4_flowtable "$bypass_443" "$block_quic"; then
+			if patch_fw4_flowtable "$bypass_443" "$block_quic"; then
+				:
+			else
+				[ "$?" -eq 1 ] || return 1
 				disable_fw4_offload || return 1
 				use_own_ft=1
 				want_hw_flag=1
@@ -566,7 +648,7 @@ setup_firewall() (
 			;;
 	esac
 
-	disable_bridge_fw4_offload
+	disable_bridge_fw4_offload || return 1
 
 	local dev_csv=""
 	if [ "$use_own_ft" -eq 1 ]; then
@@ -578,13 +660,9 @@ setup_firewall() (
 		[ -z "$dev_csv" ] && use_own_ft=0
 	fi
 
-	local q_spec="$q_start"
-	[ "$q_end" -gt "$q_start" ] && q_spec="${q_start}-${q_end}"
-
 	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
 
-	local nft_err=""
-	if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+	if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 		mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 		return 0
 	fi
@@ -592,7 +670,7 @@ setup_firewall() (
 	if [ "$use_own_ft" -eq 1 ] && [ "$want_hw_flag" -eq 1 ]; then
 		log_msg warn "hardware flowtable offload failed (${nft_err}); retrying with software flowtable"
 		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
-		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+		if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
 		fi
@@ -601,13 +679,14 @@ setup_firewall() (
 	if [ "$use_own_ft" -eq 1 ]; then
 		log_msg warn "software flowtable setup failed (${nft_err}); falling back to NFQUEUE-only ruleset"
 		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
-		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+		if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
 		fi
 	fi
 
 	log_msg err "failed to load uarf nftables ruleset: ${nft_err}"
+	restore_fw4 || return 1
 	return 1
 )
 
@@ -908,14 +987,14 @@ start_service() {
 
 	enabled="$(read_flag enabled 0)" || return 1
 	if [ "$enabled" -ne 1 ]; then
-		cleanup_firewall
+		cleanup_firewall || return 1
 		UARF_START_RC=0
 		return 0
 	fi
 
 	if [ -f "${UARF_CG_ACTIVE_FILE:-/tmp/campusguard/active_mode}" ]; then
 		log_msg warn "CampusGuard is actively orchestrating uarf-core; skipping standalone uarf service to prevent NFQUEUE/nftables collision"
-		cleanup_firewall
+		cleanup_firewall || return 1
 		UARF_START_RC=0
 		return 0
 	fi
@@ -927,7 +1006,7 @@ start_service() {
 	if [ "$handle_fw" -eq 1 ]; then
 		apply_uci_firewall || return 1
 	else
-		cleanup_firewall
+		cleanup_firewall || return 1
 	fi
 
 	procd_open_instance "uarf"
@@ -1006,6 +1085,7 @@ stop_service() {
 }
 
 restart() {
+	[ -f "${UARF_CG_ACTIVE_FILE:-/tmp/campusguard/active_mode}" ] && return 0
 	local UARF_RESTARTING=1
 	local enabled handle_fw rc=0 old_pids=""
 	config_load uarf

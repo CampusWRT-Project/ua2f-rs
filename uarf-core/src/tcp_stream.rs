@@ -9,18 +9,32 @@ use crate::http_dfa::{FlowVerdict, HttpStreamDfa, UaSpan};
 
 const HISTORY_PACKETS: usize = 128;
 const HISTORY_BYTES: usize = 65_536;
+const MAX_SPANS_PER_STREAM: usize = HISTORY_PACKETS * 2;
 const MAX_OOB_BODY_RANGES: usize = 8;
 
 struct RewriteRecord {
     seq: u32,
-    len: usize,
-    spans: SmallVec<[UaSpan; 1]>,
+    // Both segments and spans are nonempty. Store 1..=65536 in 16 bits.
+    len_minus_one: u16,
+    span_count: u16,
 }
+
+// One ring for the entire stream avoids a heap allocation per multi-header
+// record. Record order and span order always advance together.
+struct RewriteSpan {
+    offset: u16,
+    len_minus_one: u16,
+    repl_offset: u32,
+}
+
+pub const REPLAY_BYTES_PER_STREAM: usize =
+    HISTORY_PACKETS * size_of::<RewriteRecord>() + MAX_SPANS_PER_STREAM * size_of::<RewriteSpan>();
 
 pub struct TcpStream {
     dfa: HttpStreamDfa,
     history: VecDeque<RewriteRecord>,
     history_bytes: usize,
+    history_spans: VecDeque<RewriteSpan>,
     syn_seq: Option<u32>,
     next_seq: Option<u32>,
     verdict: FlowVerdict,
@@ -34,6 +48,7 @@ impl TcpStream {
             dfa: HttpStreamDfa::new(),
             history: VecDeque::new(),
             history_bytes: 0,
+            history_spans: VecDeque::new(),
             syn_seq: None,
             next_seq: None,
             verdict: FlowVerdict::NeedMore,
@@ -97,19 +112,22 @@ impl TcpStream {
             .map(|expected| seq.wrapping_sub(expected) as i32)
     }
 
-    pub fn observe_syn(&mut self, seq: u32) {
+    pub fn observe_syn(&mut self, seq: u32) -> bool {
         if self.syn_seq == Some(seq) {
-            return;
+            return true;
         }
         // Ignore mid-stream SYNs once payload has already been seen on this conntrack flow
         // (avoids spoofed/late SYN resetting DFA state mid-request).
-        if self.next_seq.is_some() && !self.history.is_empty() {
-            return;
+        if self.next_seq.is_some()
+            && (self.syn_seq.is_none() || self.next_seq != self.syn_seq.map(|s| s.wrapping_add(1)))
+        {
+            return false;
         }
         *self = Self::new();
         self.syn_seq = Some(seq);
         // RFC 7413 TFO SYNs carry payload starting at seq+1; keep next_seq at seq+1 either way.
         self.next_seq = Some(seq.wrapping_add(1));
+        true
     }
 
     /// `None` means the packet must be dropped; no parser state was advanced.
@@ -145,19 +163,23 @@ impl TcpStream {
             if (seq.wrapping_sub(first.seq) as i32) < 0 {
                 return None;
             }
+            let mut retained = self.history_spans.iter();
             for record in &self.history {
-                for span in &record.spans {
+                for span in retained.by_ref().take(usize::from(record.span_count)) {
                     let relative = record
                         .seq
-                        .wrapping_add(span.offset as u32)
+                        .wrapping_add(u32::from(span.offset))
                         .wrapping_sub(seq) as i32 as i64;
                     let start = relative.max(0) as usize;
-                    let end = (relative + span.len as i64).min(old_len as i64).max(0) as usize;
+                    let end = (relative + i64::from(span.len_minus_one) + 1)
+                        .min(old_len as i64)
+                        .max(0) as usize;
                     if end > start {
                         spans.push(UaSpan {
                             offset: start,
                             len: end - start,
-                            repl_offset: span.repl_offset + (start as i64 - relative) as usize,
+                            repl_offset: span.repl_offset as usize
+                                + (start as i64 - relative) as usize,
                         });
                     }
                 }
@@ -178,27 +200,49 @@ impl TcpStream {
             offset: span.offset + old_len,
             ..*span
         }));
-        // Replay before expiring records. Pushing into a full deque first
-        // would permanently double its allocation at segment 129.
-        while self.history.len() >= HISTORY_PACKETS || len > HISTORY_BYTES - self.history_bytes {
-            let Some(old) = self.history.pop_front() else {
-                break;
-            };
-            self.history_bytes -= old.len;
-        }
-        if len <= HISTORY_BYTES {
-            self.history.push_back(RewriteRecord {
-                seq: new_seq,
-                len,
-                spans: SmallVec::from_slice(&fresh),
-            });
-            self.history_bytes += len;
-        }
+        self.retain_segment(new_seq, len, &fresh);
         self.next_seq = Some(seq.wrapping_add(payload.len() as u32));
         if !self.oob_body_ranges.is_empty() {
             self.drain_contiguous_oob_body();
         }
         Some(self.verdict)
+    }
+    fn retain_segment(&mut self, seq: u32, len: usize, spans: &[UaSpan]) {
+        // Never retain a partial record. An unrepresentable segment advances
+        // the replay floor, so a retry fails closed instead of missing spans.
+        if len > HISTORY_BYTES
+            || spans.len() > MAX_SPANS_PER_STREAM
+            || spans.iter().any(|s| u32::try_from(s.repl_offset).is_err())
+        {
+            self.history.clear();
+            self.history_spans.clear();
+            self.history_bytes = 0;
+            return;
+        }
+        // Evict before pushing into either power-of-two ring to avoid doubling.
+        while self.history.len() >= HISTORY_PACKETS
+            || len > HISTORY_BYTES - self.history_bytes
+            || self.history_spans.len() + spans.len() > MAX_SPANS_PER_STREAM
+        {
+            let Some(old) = self.history.pop_front() else {
+                break;
+            };
+            self.history_bytes -= usize::from(old.len_minus_one) + 1;
+            self.history_spans.drain(..usize::from(old.span_count));
+        }
+        for span in spans {
+            self.history_spans.push_back(RewriteSpan {
+                offset: span.offset as u16,
+                len_minus_one: (span.len - 1) as u16,
+                repl_offset: span.repl_offset as u32,
+            });
+        }
+        self.history.push_back(RewriteRecord {
+            seq,
+            len_minus_one: (len - 1) as u16,
+            span_count: spans.len() as u16,
+        });
+        self.history_bytes += len;
     }
 }
 
@@ -340,10 +384,42 @@ mod tests {
             let mut stream = TcpStream::new();
             let input = req.repeat(count);
             let output = rewrite(&mut stream, seq, &input).unwrap();
-            assert_eq!(stream.history.back().unwrap().spans.len(), count);
+            assert_eq!(
+                usize::from(stream.history.back().unwrap().span_count),
+                count
+            );
             let suffix = rewrite(&mut stream, seq.wrapping_add(31), &input[31..]).unwrap();
             assert_eq!(suffix, output[31..]);
         }
+    }
+
+    #[test]
+    fn two_spans_replay_across_the_full_window_and_overflow_expires_whole_records() {
+        let req = b"GET / HTTP/1.1\r\nUser-Agent: abc\r\nUser-Agent: def\r\n\r\n";
+        let mut stream = TcpStream::new();
+        let seq = |i: usize| (u32::MAX - 80).wrapping_add((i * req.len()) as u32);
+        let expected = rewrite(&mut stream, seq(0), req).unwrap();
+        for i in 1..=HISTORY_PACKETS {
+            assert_eq!(rewrite(&mut stream, seq(i), req).unwrap(), expected);
+        }
+        for i in 1..=HISTORY_PACKETS {
+            assert_eq!(rewrite(&mut stream, seq(i), req).unwrap(), expected);
+        }
+        assert_eq!(stream.history_spans.capacity(), MAX_SPANS_PER_STREAM);
+        assert!(rewrite(&mut stream, seq(0), req).is_none());
+        let dense = req.repeat(HISTORY_PACKETS + 1);
+        let next = seq(HISTORY_PACKETS + 1);
+        assert_eq!(
+            rewrite(&mut stream, next, &dense).unwrap(),
+            expected.repeat(HISTORY_PACKETS + 1)
+        );
+        assert!(stream.history.is_empty());
+        assert!(stream.history_spans.is_empty());
+        assert!(rewrite(&mut stream, next, &dense).is_none());
+        assert_eq!(
+            rewrite(&mut stream, next.wrapping_add(dense.len() as u32), req).unwrap(),
+            expected
+        );
     }
 
     #[test]

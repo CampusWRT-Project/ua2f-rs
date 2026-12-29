@@ -2,6 +2,7 @@
 """No router access: exercise the readiness probe with deterministic replies."""
 import unittest
 
+from render_report import queue_deltas
 from verify_router import (
     core_has_ebpf,
     read_queue_config,
@@ -12,6 +13,17 @@ from verify_router import (
 
 class ReadinessTests(unittest.TestCase):
     """Checks configuration and remote replies without making SSH calls."""
+
+    def test_per_queue_deltas_and_generation(self):
+        before = "\n".join(f"QUEUE: {n} 45 2 0 4294967295" for n in range(10010, 10014))
+        after = before.replace("2 0 4294967295", "4 1 10", 1)
+        queues = queue_deltas(before, after)
+        self.assertEqual(queues[10010], {"packets": 11, "dropped": 2, "user_dropped": 1})
+        self.assertEqual(queues[10013]["packets"], 0)
+        with self.assertRaises(ValueError):
+            queue_deltas(before, "")
+        with self.assertRaises(ValueError):
+            queue_deltas(before, after.replace("45 ", "99 "))
 
     def test_job_directory_requires_exact_mktemp_name(self) -> None:
         path = "/tmp/uarf-suite.Abcd12"

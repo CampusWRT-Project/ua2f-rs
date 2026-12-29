@@ -34,12 +34,15 @@ endif
 CARGO_PKG_CONFIG_VARS += CARGO_PROFILE_RELEASE_STRIP=symbols
 
 ifeq ($(filter aarch64 arm powerpc64 riscv64 s390x x86_64,$(ARCH)),)
-  UARF_CARGO_EXTRA_ARGS:=--no-default-features
   UARF_INSTALL_EBPF:=0
 else ifeq ($(CONFIG_BIG_ENDIAN),y)
   UARF_INSTALL_EBPF:=0
 else
   UARF_INSTALL_EBPF:=1
+endif
+
+ifeq ($(UARF_INSTALL_EBPF),0)
+  UARF_CARGO_EXTRA_ARGS:=--no-default-features
 endif
 
 define Package/uarf

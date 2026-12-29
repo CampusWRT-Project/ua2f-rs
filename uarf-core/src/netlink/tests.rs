@@ -191,3 +191,114 @@ fn netlink_header_overwrites_previous_contents_and_uses_network_queue_order() {
     assert_eq!(msg[8..12], 42u32.to_ne_bytes());
     assert_eq!(msg[12..], [0, 0, 0, 0, 2, 0, 1, 2]);
 }
+
+use std::os::unix::net::UnixDatagram;
+use std::time::Duration;
+
+fn startup_pair() -> (NfqSocket, UnixDatagram) {
+    let (socket, peer) = UnixDatagram::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    (
+        NfqSocket {
+            fd: socket.into(),
+            queue_num: 10010,
+            seq: 8,
+            recv_buf: vec![0; RECEIVE_BUFFER_LEN].into_boxed_slice(),
+            bound: false,
+            startup_accepted: 0,
+        },
+        peer,
+    )
+}
+
+fn ack(seq: u32, errno: i32) -> [u8; 20] {
+    let mut msg = [0; 20];
+    msg[..4].copy_from_slice(&20u32.to_ne_bytes());
+    msg[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+    msg[8..12].copy_from_slice(&seq.to_ne_bytes());
+    msg[16..].copy_from_slice(&(-errno).to_ne_bytes());
+    msg
+}
+
+#[test]
+fn startup_ack_first_and_stale_sequence() {
+    for stale in [false, true] {
+        let (mut socket, peer) = startup_pair();
+        if stale {
+            peer.send(&ack(6, libc::EPERM)).unwrap();
+        }
+        peer.send(&ack(7, 0)).unwrap();
+        socket
+            .recv_ack(7, startup::StartupDeadline::after(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(socket.startup_accepted, 0);
+    }
+}
+
+#[test]
+fn startup_short_and_long_packets_get_unmodified_accept_before_ack() {
+    for len in [40, MAX_PACKET_COPY as usize] {
+        let (mut socket, peer) = startup_pair();
+        let mut packet = packet_message(len, false, None);
+        packet[4..6].copy_from_slice(&((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET).to_ne_bytes());
+        peer.send(&packet).unwrap();
+        peer.send(&ack(7, 0)).unwrap();
+        socket
+            .recv_ack(7, startup::StartupDeadline::after(Duration::from_secs(1)))
+            .unwrap();
+        let mut verdict = [0; 128];
+        assert_eq!(peer.recv(&mut verdict).unwrap(), 32);
+        assert_eq!(verdict[18..20], 10010u16.to_be_bytes());
+        assert_eq!(verdict[22..24], NFQA_VERDICT_HDR.to_ne_bytes());
+        assert_eq!(verdict[24..28], NF_ACCEPT.to_be_bytes());
+        assert_eq!(verdict[28..32], 123u32.to_be_bytes());
+        assert_eq!(socket.startup_accepted, 1);
+    }
+}
+
+#[test]
+fn startup_error_preserves_errno() {
+    let (mut socket, peer) = startup_pair();
+    peer.send(&ack(7, libc::EBUSY)).unwrap();
+    let err = socket
+        .recv_ack(7, startup::StartupDeadline::after(Duration::from_secs(1)))
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+}
+
+#[test]
+fn startup_missing_or_wrong_ack_times_out() {
+    for stale in [false, true] {
+        let (mut socket, peer) = startup_pair();
+        if stale {
+            peer.send(&ack(6, 0)).unwrap();
+        }
+        let err = socket
+            .recv_ack(
+                7,
+                startup::StartupDeadline::after(Duration::from_millis(10)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+#[test]
+fn receive_and_verdict_failures_are_distinct() {
+    let (mut socket, peer) = startup_pair();
+    let stats = crate::RuntimeStats::new();
+    peer.send(&[1, 2, 3]).unwrap();
+    assert!(matches!(
+        socket.recv_batch(|_, _| unreachable!(), &stats),
+        Err(QueueError::Receive(_))
+    ));
+    let mut packet = packet_message(40, false, None);
+    packet[4..6].copy_from_slice(&((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET).to_ne_bytes());
+    peer.send(&packet).unwrap();
+    // A Unix socket cannot deliver a verdict to an AF_NETLINK destination.
+    assert!(matches!(
+        socket.recv_batch(|_, _| (false, None, None), &stats),
+        Err(QueueError::Verdict(_))
+    ));
+    assert_eq!(crate::counter_value(&stats.verdicts_sent), 0);
+}

@@ -10,6 +10,7 @@ bash -n "$ROOT/scripts/verify_package_release.sh"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+export SOURCE_DATE_EPOCH=1798553770
 FAKE_BIN="$TMP_DIR/uarf-core"
 FAKE_EBPF="$TMP_DIR/uarf-ebpf"
 printf '\177ELFmock-uarf-core\n' > "$FAKE_BIN"
@@ -29,6 +30,68 @@ bash "$ROOT/scripts/verify_package_release.sh" \
   --version v0.1.0-git.abc1234 \
   --ebpf "$FAKE_EBPF" \
   --dist-dir "$TMP_DIR/dist-x86"
+
+args=(--target x86_64-unknown-linux-musl --version v0.1.0-git.abc1234 --bin "$FAKE_BIN")
+verify_x86() {
+  bash "$ROOT/scripts/verify_package_release.sh" "${args[@]}" --ebpf "$FAKE_EBPF" --dist-dir "$1"
+}
+for mask in 022 027 077; do
+  (umask "$mask"; verify_x86 "$TMP_DIR/dist-x86")
+  echo "[test_package_release] recorded modes verified under umask $mask"
+done
+
+# Export only the files the packager needs. Do not inherit a parent checkout's epoch.
+export_dir="$TMP_DIR/export"
+mkdir -p "$export_dir/scripts" "$export_dir/openwrt/uarf"
+cp "$ROOT/scripts/package_release.sh" "$export_dir/scripts/"
+cp -R "$ROOT/openwrt/uarf/files" "$export_dir/openwrt/uarf/"
+pack="$export_dir/scripts/package_release.sh"
+if env -u SOURCE_DATE_EPOCH bash "$pack" "${args[@]}" --no-ebpf 2>"$TMP_DIR/error"; then
+  echo 'FAIL: missing release timestamp accepted' >&2
+  exit 1
+fi
+grep -q 'set SOURCE_DATE_EPOCH' "$TMP_DIR/error"
+if CARGO_TARGET_DIR="$TMP_DIR/external" bash "$pack" "${args[@]}" 2>"$TMP_DIR/error"; then
+  echo 'FAIL: missing eBPF object silently omitted' >&2
+  exit 1
+fi
+grep -q -- '--no-ebpf' "$TMP_DIR/error"
+obj_dir="$TMP_DIR/external/bpfel-unknown-none/release"
+mkdir -p "$obj_dir"
+cp "$FAKE_EBPF" "$obj_dir/uarf-ebpf"
+CARGO_TARGET_DIR="$TMP_DIR/external" bash "$pack" "${args[@]}"
+CARGO_TARGET_DIR="$TMP_DIR/external" bash "$ROOT/scripts/verify_package_release.sh" \
+  "${args[@]}" --dist-dir "$export_dir/dist"
+for archive in "$TMP_DIR"/dist-x86/*; do
+  cmp "$archive" "$export_dir/dist/${archive##*/}"
+done
+
+# Corrupt each container independently, keeping the executable's content intact.
+for kind in bundle ipk; do
+  bad="$TMP_DIR/bad-$kind"
+  cp -R "$TMP_DIR/dist-x86" "$bad"
+  mkdir "$bad/data"
+  bundles=("$bad"/*.tar.gz)
+  packages=("$bad"/*.ipk)
+  if [ "$kind" = bundle ]; then
+    tar --same-permissions -xzf "$bad"/*.tar.gz -C "$bad/data"
+    chmod 0700 "$bad"/data/*/uarf-core
+    tar -czf "${bundles[0]}" -C "$bad/data" .
+  else
+    mkdir "$bad/outer"
+    tar --same-permissions -xzf "$bad"/*.ipk -C "$bad/outer"
+    tar --same-permissions -xzf "$bad/outer/data.tar.gz" -C "$bad/data"
+    chmod 0700 "$bad/data/usr/bin/uarf-core"
+    tar -czf "$bad/outer/data.tar.gz" -C "$bad/data" .
+    tar -czf "${packages[0]}" -C "$bad/outer" ./debian-binary ./control.tar.gz ./data.tar.gz
+  fi
+  if verify_x86 "$bad" 2>"$TMP_DIR/error"; then
+    echo "FAIL: wrong $kind mode accepted" >&2
+    exit 1
+  fi
+  grep -q 'expected mode 755' "$TMP_DIR/error"
+  echo "[test_package_release] rejected recorded mode 700 in $kind"
+done
 
 # Rebuild with unrelated file timestamps and a different umask.
 touch -d @123456789 "$FAKE_BIN" "$FAKE_EBPF"

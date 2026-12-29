@@ -490,6 +490,7 @@ sample_router_snapshot() {
     rsh "
         head -n1 /proc/stat
         if [ '${want_proc}' = '1' ]; then
+            awk '\$1 >= 10010 && \$1 <= 10013 { print \"QUEUE:\", \$1, \$2, \$6, \$7, \$8 }' /proc/net/netfilter/nfnetlink_queue || exit 1
             pid=''
             for c in /proc/[0-9]*/comm; do
                 [ -r \"\$c\" ] || continue
@@ -520,25 +521,25 @@ run_workload() {
 
     log "    [${mode}] Running ${wk_name} (mode=${cli_mode}, path=${path}, c=${conc}, warmup=${warmup}, reqs=${reqs})..."
 
-    local snap_before snap_after t0_ms t1_ms wall_sec
-    snap_before="$(sample_router_snapshot "$want_proc")"
-    t0_ms="$(monotonic_ms)"
-
-    local cli_out
-    cli_out="$("$BENCH_CLI" \
-        --host "$ROUTER_IP" \
-        --port 18080 \
-        --mode "$cli_mode" \
-        --path "$path" \
-        --concurrency "$conc" \
-        --warmup "$warmup" \
-        --requests "$reqs" \
-        --json)"
-
-    t1_ms="$(monotonic_ms)"
-    snap_after="$(sample_router_snapshot "$want_proc")"
-    # Monotonic time avoids wall-clock changes and epoch-sized awk precision loss.
-    wall_sec="$(python3 -c 'import sys; print((int(sys.argv[2])-int(sys.argv[1]))/1000)' "$t0_ms" "$t1_ms")"
+    # The client holds the workers after warmup/reset and before /__stats.
+    local snap_before snap_after wall_sec cli_out phase pid reader writer
+    coproc CLIENT {
+        "$BENCH_CLI" --host "$ROUTER_IP" --port 18080 --mode "$cli_mode" \
+            --path "$path" --concurrency "$conc" --warmup "$warmup" \
+            --requests "$reqs" --json --sync-window
+    }
+    pid=$CLIENT_PID
+    reader=${CLIENT[0]}
+    writer=${CLIENT[1]}
+    read -r -u "$reader" phase && [[ "$phase" == ready ]] || return 1
+    snap_before="$(sample_router_snapshot "$want_proc" </dev/null)"
+    printf 'continue\n' >&"$writer"
+    read -r -u "$reader" phase && [[ "$phase" == done ]] || return 1
+    snap_after="$(sample_router_snapshot "$want_proc" </dev/null)"
+    printf 'continue\n' >&"$writer"
+    IFS= read -r -u "$reader" cli_out
+    wait "$pid"
+    wall_sec="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["duration_sec"])' <<<"$cli_out")"
 
     local b_stat a_stat b_proc a_proc rss_kb hwm_kb
     b_stat="$(printf '%s\n' "$snap_before" | head -n1)"
@@ -570,9 +571,11 @@ run_workload() {
         --rss-kb "$rss_kb" \
         --hwm-kb "$hwm_kb")"
 
-    python3 - "$out_json" "$cli_out" "$cpu_json" "$mode" <<'PY_WK'
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$SCRIPT_DIR" python3 - "$out_json" "$cli_out" "$cpu_json" "$mode" "$snap_before" "$snap_after" <<'PY_WK'
 import json, sys
+from render_report import queue_deltas
 out_path, cli_s, cpu_s = sys.argv[1:4]
+queues = {} if sys.argv[4] == "direct" else queue_deltas(*sys.argv[5:7])
 cli = json.loads(cli_s)
 cpu = json.loads(cpu_s)
 stats = cli["server_stats"]
@@ -580,7 +583,7 @@ expected = "leaked" if sys.argv[4] == "direct" else "rewritten_f"
 if not stats["enabled"] or stats[expected] != cli["requests"]:
     raise SystemExit(f"unexpected UA counts in {sys.argv[4]}: {stats}")
 with open(out_path, "w", encoding="utf-8") as f:
-    json.dump({"cli": cli, "cpu": cpu}, f, indent=2)
+    json.dump({"cli": cli, "cpu": cpu, "queues": queues}, f, indent=2)
 lat = cli.get("latency_ms", {})
 srv = cli.get("server_stats", {})
 print(
@@ -595,7 +598,8 @@ PY_WK
 sample_offload() {
     local flows
     flows="$(rsh "conntrack -L -p tcp --orig-dst $ROUTER_IP --dport 15201 2>/dev/null")" || return 1
-    awk '/\[OFFLOAD\]|\[HW_OFFLOAD\]/ {count++} END {print count+0}' <<<"$flows"
+    # HW_OFFLOAD may coexist with OFFLOAD on the same connection.
+    awk '/\[HW_OFFLOAD\]/ {hw++; next} /\[OFFLOAD\]/ {sw++} END {print sw+0, hw+0}' <<<"$flows"
 }
 
 run_iperf3() {
@@ -631,7 +635,9 @@ run_iperf3() {
     python3 - "$ipf_raw" "$out_json" "$mid_offload" "$post_offload" <<'PY_IPF'
 import json, sys
 raw_p, out_p, mid_s, post_s = sys.argv[1:5]
-mid, post = int(mid_s), int(post_s)
+mid_sw, mid_hw = map(int, mid_s.split())
+post_sw, post_hw = map(int, post_s.split())
+mid, post = mid_sw + mid_hw, post_sw + post_hw
 mbps = None
 try:
     d = json.loads(open(raw_p, encoding="utf-8").read())
@@ -646,13 +652,15 @@ if mbps is None:
 res = {
     "skipped": False,
     "mbps": mbps,
+    "software_offload": {"mid": mid_sw, "post": post_sw, "peak": max(mid_sw, post_sw)},
+    "hardware_offload": {"mid": mid_hw, "post": post_hw, "peak": max(mid_hw, post_hw)},
     "conntrack_offload_mid": mid,
     "conntrack_offload_post": post,
     "conntrack_offload_peak": max(mid, post),
 }
 with open(out_p, "w", encoding="utf-8") as f:
     json.dump(res, f, indent=2)
-print(f"      -> iperf3: {mbps} Mbps | conntrack OFFLOAD peak={res['conntrack_offload_peak']} (mid={mid}, post={post})")
+print(f"      -> iperf3: {mbps} Mbps | conntrack OFFLOAD peak={res['conntrack_offload_peak']} (mid SW/HW={mid_sw}/{mid_hw}, post SW/HW={post_sw}/{post_hw})")
 PY_IPF
 }
 

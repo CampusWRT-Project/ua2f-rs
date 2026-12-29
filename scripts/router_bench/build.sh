@@ -48,7 +48,7 @@ echo "==> CARGO_TARGET_DIR: $CARGO_TARGET_DIR"
 
 echo "==> [1/3] Building bench_srv for aarch64-unknown-linux-musl (static, rust-lld)..."
 RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static" \
-    cargo build --release \
+    cargo build --locked --release \
     --manifest-path "$SCRIPT_DIR/bench_srv/Cargo.toml" \
     --target aarch64-unknown-linux-musl
 cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/bench_srv" "$BUILD_DIR/bench_srv_aarch64"
@@ -71,12 +71,12 @@ fi
 echo "    OK: AArch64 static binary verified (INTERP count = 0)"
 
 echo "==> [2/3] Building bench_srv for host..."
-cargo build --release --manifest-path "$SCRIPT_DIR/bench_srv/Cargo.toml"
+cargo build --locked --release --manifest-path "$SCRIPT_DIR/bench_srv/Cargo.toml"
 cp "$CARGO_TARGET_DIR/release/bench_srv" "$BUILD_DIR/bench_srv_host"
 chmod +x "$BUILD_DIR/bench_srv_host"
 
 echo "==> [3/3] Building bench_cli for host..."
-cargo build --release --manifest-path "$SCRIPT_DIR/bench_cli/Cargo.toml"
+cargo build --locked --release --manifest-path "$SCRIPT_DIR/bench_cli/Cargo.toml"
 cp "$CARGO_TARGET_DIR/release/bench_cli" "$BUILD_DIR/bench_cli"
 chmod +x "$BUILD_DIR/bench_cli"
 

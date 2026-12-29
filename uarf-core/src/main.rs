@@ -16,13 +16,10 @@ mod worker;
 use crate::http_dfa::FlowVerdict;
 use crate::worker::Worker;
 use config::parse_args;
+use stats_export::counters::{RateLimit, StatCounter};
 #[cfg(feature = "ebpf")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_has_atomic = "64")]
-type StatCounter = std::sync::atomic::AtomicU64;
-#[cfg(not(target_has_atomic = "64"))]
-type StatCounter = std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,12 +44,10 @@ extern "C" fn handle_usr1(_sig: libc::c_int) {
 }
 
 fn counter_value(counter: &StatCounter) -> u64 {
-    let value = counter.load(Ordering::Relaxed);
-    #[cfg(not(target_has_atomic = "64"))]
-    let value = value as u64;
-    value
+    counter.load(Ordering::Relaxed)
 }
 
+#[derive(Default)]
 struct RuntimeStats {
     packets_seen: StatCounter,
     empty_payload_fastpath: StatCounter,
@@ -70,28 +65,30 @@ struct RuntimeStats {
     quic_blocked: StatCounter,
     desync_reordered: StatCounter,
     desync_injected: StatCounter,
+    verdicts_sent: StatCounter,
+    startup_accepted: StatCounter,
+    receive_errors: StatCounter,
+    verdict_errors: StatCounter,
+    ct_overruns: StatCounter,
+    ct_truncated: StatCounter,
+    ct_receive_errors: StatCounter,
 }
 
 impl RuntimeStats {
     fn new() -> Self {
-        Self {
-            packets_seen: StatCounter::new(0),
-            empty_payload_fastpath: StatCounter::new(0),
-            l1_non_http_hits: StatCounter::new(0),
-            marked_not_http: StatCounter::new(0),
-            marked_keepalive: StatCounter::new(0),
-            marked_close_offload: StatCounter::new(0),
-            ua_rewritten: StatCounter::new(0),
-            ct_destroyed: StatCounter::new(0),
-            l3_mutated: StatCounter::new(0),
-            ttl_rewritten: StatCounter::new(0),
-            ipid_zeroed: StatCounter::new(0),
-            tcp_ts_cleared: StatCounter::new(0),
-            tcp_win_rewritten: StatCounter::new(0),
-            quic_blocked: StatCounter::new(0),
-            desync_reordered: StatCounter::new(0),
-            desync_injected: StatCounter::new(0),
+        Self::default()
+    }
+
+    fn record_destroy_error(&self, err: &std::io::Error) -> bool {
+        if err.raw_os_error() == Some(libc::ENOBUFS) {
+            self.ct_overruns.fetch_add(1, Ordering::Relaxed);
+        } else if err.kind() == std::io::ErrorKind::InvalidData {
+            self.ct_truncated.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.ct_receive_errors.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        true
     }
 }
 
@@ -249,7 +246,18 @@ fn main() -> std::io::Result<()> {
                 !SHUTDOWN.load(Ordering::Relaxed)
             },
         ) {
-            Ok(sock) => nfq_sockets.push((qnum, sock)),
+            Ok(sock) => {
+                stats
+                    .startup_accepted
+                    .fetch_add(sock.startup_accepted, Ordering::Relaxed);
+                stats
+                    .packets_seen
+                    .fetch_add(sock.startup_accepted, Ordering::Relaxed);
+                stats
+                    .verdicts_sent
+                    .fetch_add(sock.startup_accepted, Ordering::Relaxed);
+                nfq_sockets.push((qnum, sock));
+            }
             Err(e) => {
                 eprintln!(
                     "[uarf-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
@@ -258,6 +266,70 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+
+    // Conntrack DESTROY event listener + periodic 30s idle session sweeper.
+    let ct_sessions = Arc::clone(&sessions);
+    let ct_stats = Arc::clone(&stats);
+    let ct_handle = thread::Builder::new()
+        .name("ct-destroy".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut last_sweep = Instant::now();
+            let mut error_log = RateLimit::default();
+            let mut recovery_pending = false;
+            match ConntrackDestroyListener::open() {
+                Ok(mut listener) => {
+                    while !SHUTDOWN.load(Ordering::Relaxed) {
+                        if let Err(err) = listener.poll_destroyed(|cid| {
+                            if ct_sessions.remove(cid) {
+                                ct_stats.ct_destroyed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }) {
+                            if SHUTDOWN.load(Ordering::Relaxed) {break;}
+                            let loss = ct_stats.record_destroy_error(&err);
+                            recovery_pending |= loss;
+                            if error_log.allow() { eprintln!("[uarf-core] conntrack event error: {err}"); }
+                            thread::sleep(Duration::from_millis(if loss { 10 } else { 1000 }));
+                        }
+                        // Coalesce bursts. A lost destroy is not proof any specific flow died.
+                        if last_sweep.elapsed() >= Duration::from_secs(if recovery_pending { 5 } else { 30 }) {
+                            recovery_pending = false;
+                            ct_sessions.sweep_expired(Instant::now());
+                            last_sweep = Instant::now();
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[uarf-core] warning: conntrack destroy listener unavailable ({e}); using TTL sweep only");
+                    while !SHUTDOWN.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_secs(1));
+                        if last_sweep.elapsed() >= Duration::from_secs(30) {
+                            ct_sessions.sweep_expired(Instant::now());
+                            last_sweep = Instant::now();
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| std::io::Error::new(e.kind(), format!("starting ct-destroy: {e}")))?;
+
+    // NFQUEUE worker threads.
+    let mut workers = Vec::with_capacity(cfg.queue_count as usize);
+    for (qnum, sock) in nfq_sockets {
+        let worker = Worker {
+            queue_num: qnum,
+            cfg: cfg.clone(),
+            sessions: Arc::clone(&sessions),
+            stats: Arc::clone(&stats),
+            ua_samples: ua_samples.as_ref().map(Arc::clone),
+        };
+        let h = thread::Builder::new()
+            .name(format!("nfq-{qnum}"))
+            .stack_size(256 * 1024)
+            .spawn(move || worker.run(sock))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("starting nfq-{qnum}: {e}")))?;
+        workers.push(h);
     }
 
     // Optional Stage-2 Aya eBPF TC fast-path loader (with graceful fallback to pure NFQUEUE).
@@ -297,64 +369,8 @@ fn main() -> std::io::Result<()> {
         _ => None,
     };
 
-    // Conntrack DESTROY event listener + periodic 30s idle session sweeper.
-    let ct_sessions = Arc::clone(&sessions);
-    let ct_stats = Arc::clone(&stats);
-    let ct_handle = thread::Builder::new()
-        .name("ct-destroy".into())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let mut last_sweep = Instant::now();
-            match ConntrackDestroyListener::open() {
-                Ok(mut listener) => {
-                    while !SHUTDOWN.load(Ordering::Relaxed) {
-                        if let Err(err) = listener.poll_destroyed(|cid| {
-                            if ct_sessions.remove(cid) {
-                                ct_stats.ct_destroyed.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }) {
-                            eprintln!("[uarf-core] conntrack event error: {err}");
-                            thread::sleep(Duration::from_secs(1));
-                        }
-                        if last_sweep.elapsed() >= Duration::from_secs(30) {
-                            ct_sessions.sweep_expired(Instant::now());
-                            last_sweep = Instant::now();
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[uarf-core] warning: conntrack destroy listener unavailable ({e}); using TTL sweep only");
-                    while !SHUTDOWN.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(1));
-                        if last_sweep.elapsed() >= Duration::from_secs(30) {
-                            ct_sessions.sweep_expired(Instant::now());
-                            last_sweep = Instant::now();
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|e| std::io::Error::new(e.kind(), format!("starting ct-destroy: {e}")))?;
-
-    // NFQUEUE worker threads.
-    let mut workers = Vec::with_capacity(cfg.queue_count as usize);
-    for (qnum, sock) in nfq_sockets {
-        let worker = Worker {
-            queue_num: qnum,
-            cfg: cfg.clone(),
-            sessions: Arc::clone(&sessions),
-            stats: Arc::clone(&stats),
-            ua_samples: ua_samples.as_ref().map(Arc::clone),
-        };
-        let h = thread::Builder::new()
-            .name(format!("nfq-{qnum}"))
-            .stack_size(256 * 1024)
-            .spawn(move || worker.run(sock))
-            .map_err(|e| std::io::Error::new(e.kind(), format!("starting nfq-{qnum}: {e}")))?;
-        workers.push(h);
-    }
-
-    let export_snapshot = |path: &std::path::Path| {
+    let mut stats_log = RateLimit::default();
+    let mut export_snapshot = |path: &std::path::Path, stopping: bool| {
         let nfq_snap = NfqSnapshot {
             packets_seen: counter_value(&stats.packets_seen),
             l0_empty: counter_value(&stats.empty_payload_fastpath),
@@ -372,6 +388,13 @@ fn main() -> std::io::Result<()> {
             desync_reordered: counter_value(&stats.desync_reordered),
             desync_injected: counter_value(&stats.desync_injected),
             ct_destroyed: counter_value(&stats.ct_destroyed),
+            verdicts_sent: counter_value(&stats.verdicts_sent),
+            startup_accepted: counter_value(&stats.startup_accepted),
+            receive_errors: counter_value(&stats.receive_errors),
+            verdict_errors: counter_value(&stats.verdict_errors),
+            ct_overruns: counter_value(&stats.ct_overruns),
+            ct_truncated: counter_value(&stats.ct_truncated),
+            ct_receive_errors: counter_value(&stats.ct_receive_errors),
         };
         #[cfg(feature = "ebpf")]
         let ebpf_snap = if let Some(ref fp) = ebpf_guard {
@@ -396,6 +419,7 @@ fn main() -> std::io::Result<()> {
         let ebpf_snap = EbpfSnapshot::default();
 
         let meta = StatsMeta {
+            stopping,
             uptime_s: started_at.elapsed().as_secs(),
             pid: std::process::id(),
             queue_start: cfg.queue_start,
@@ -421,6 +445,9 @@ fn main() -> std::io::Result<()> {
             &samples,
         );
         if let Err(err) = write_stats_atomic(path, &json) {
+            if !stopping && !stats_log.allow() {
+                return;
+            }
             eprintln!(
                 "[uarf-core] cannot publish stats to {}: {err}",
                 path.display()
@@ -430,13 +457,13 @@ fn main() -> std::io::Result<()> {
 
     if let Some(ref stats_path_str) = cfg.stats_file {
         let stats_path = std::path::Path::new(stats_path_str);
-        export_snapshot(stats_path);
+        export_snapshot(stats_path, SHUTDOWN.load(Ordering::Relaxed));
         let interval = Duration::from_secs(cfg.stats_interval);
         let mut last_flush = Instant::now();
         while !SHUTDOWN.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(200));
             if FLUSH_STATS.swap(false, Ordering::Relaxed) || last_flush.elapsed() >= interval {
-                export_snapshot(stats_path);
+                export_snapshot(stats_path, SHUTDOWN.load(Ordering::Relaxed));
                 last_flush = Instant::now();
             }
         }
@@ -451,7 +478,7 @@ fn main() -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("conntrack listener panicked"))?;
 
     if let Some(ref stats_path_str) = cfg.stats_file {
-        export_snapshot(std::path::Path::new(stats_path_str));
+        export_snapshot(std::path::Path::new(stats_path_str), true);
     }
 
     #[cfg(feature = "ebpf")]
@@ -473,7 +500,7 @@ fn main() -> std::io::Result<()> {
     }
 
     eprintln!(
-        "[uarf-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, l3_mutated={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}, desync_reordered={}, desync_injected={}, ct_destroyed={}, active_sessions={}",
+        "[uarf-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, l3_mutated={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}, desync_reordered={}, desync_injected={}, ct_destroyed={}, active_sessions={}, verdicts_sent={}, receive_errors={}, verdict_errors={}, ct_overruns={}, ct_truncated={}",
         stats.packets_seen.load(Ordering::Relaxed),
         stats.empty_payload_fastpath.load(Ordering::Relaxed),
         stats.l1_non_http_hits.load(Ordering::Relaxed),
@@ -491,6 +518,11 @@ fn main() -> std::io::Result<()> {
         stats.desync_injected.load(Ordering::Relaxed),
         stats.ct_destroyed.load(Ordering::Relaxed),
         sessions.len(),
+        counter_value(&stats.verdicts_sent),
+        counter_value(&stats.receive_errors),
+        counter_value(&stats.verdict_errors),
+        counter_value(&stats.ct_overruns),
+        counter_value(&stats.ct_truncated),
     );
     Ok(())
 }
@@ -602,5 +634,21 @@ mod main_logic_tests {
                 0x1000_0000 | ConnMark::HTTP_KEEPALIVE
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn destroy_loss_is_distinct_from_listener_errors() {
+        let stats = RuntimeStats::new();
+        assert!(stats.record_destroy_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)));
+        assert!(stats.record_destroy_error(&std::io::ErrorKind::InvalidData.into()));
+        assert!(!stats.record_destroy_error(&std::io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(counter_value(&stats.ct_overruns), 1);
+        assert_eq!(counter_value(&stats.ct_truncated), 1);
+        assert_eq!(counter_value(&stats.ct_receive_errors), 1);
     }
 }

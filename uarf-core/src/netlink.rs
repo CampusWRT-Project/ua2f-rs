@@ -1,4 +1,5 @@
 mod conntrack;
+mod startup;
 pub use conntrack::ConntrackDestroyListener;
 
 use std::io;
@@ -9,7 +10,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 const AF_NETLINK: libc::c_int = libc::AF_NETLINK;
 const NETLINK_NETFILTER: libc::c_int = 12;
 const SOL_NETLINK: libc::c_int = 270;
-const NETLINK_NO_ENOBUFS: libc::c_int = 5;
 
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
@@ -181,9 +181,7 @@ fn open_nf_netlink_socket(rcvbuf_bytes: i32, timeout: libc::timeval) -> io::Resu
             Ok(())
         }
     };
-    if let Err(err) = tune(SOL_NETLINK, NETLINK_NO_ENOBUFS, 1) {
-        eprintln!("[uarf-core] cannot suppress ENOBUFS: {err}");
-    }
+    // Keep ENOBUFS visible to both queue and destroy-event consumers.
     // SO_RCVBUF is capped by rmem_max. Only use it if the privileged option failed.
     if let Err(err) = tune(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, rcvbuf_bytes)
         .or_else(|_| tune(libc::SOL_SOCKET, libc::SO_RCVBUF, rcvbuf_bytes))
@@ -234,16 +232,6 @@ fn send_to_kernel(fd: RawFd, data: &[u8]) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn recv_ack(fd: RawFd, seq: u32) -> io::Result<()> {
-    let mut buf = [0u8; 512];
-    // SAFETY: recv can write at most buf.len() bytes into this exclusively borrowed array.
-    let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    parse_ack(&buf[..n as usize], seq)
 }
 
 fn parse_ack(buf: &[u8], seq: u32) -> io::Result<()> {
@@ -361,6 +349,12 @@ fn normalize_bind_error(err: io::Error, queue_num: u16, listing: Option<&str>) -
     }
 }
 
+#[derive(Debug)]
+pub enum QueueError {
+    Receive(io::Error),
+    Verdict(io::Error),
+}
+
 /// Native Netlink NFQUEUE socket bound to one queue number, with reusable buffers (zero per-packet heap allocation).
 pub struct NfqSocket {
     fd: OwnedFd,
@@ -368,6 +362,7 @@ pub struct NfqSocket {
     seq: u32,
     recv_buf: Box<[u8]>,
     bound: bool,
+    pub startup_accepted: u64,
 }
 
 impl NfqSocket {
@@ -385,6 +380,7 @@ impl NfqSocket {
             seq: 1,
             recv_buf: vec![0u8; RECEIVE_BUFFER_LEN].into_boxed_slice(),
             bound: false,
+            startup_accepted: 0,
         };
         sock.configure(queue_maxlen, copy_range)?;
         Ok(sock)
@@ -398,6 +394,7 @@ impl NfqSocket {
 
     fn configure(&mut self, queue_maxlen: u32, copy_range: u32) -> io::Result<()> {
         let mut cfg_buf = [0u8; 256];
+        let deadline = startup::StartupDeadline::after(std::time::Duration::from_secs(1));
 
         // 1. Bind queue
         let seq = self.next_seq();
@@ -413,7 +410,7 @@ impl NfqSocket {
         b.put_attr(NFQA_CFG_CMD, &cmd);
         let msg = b.finish();
         send_to_kernel(self.fd.as_raw_fd(), msg)?;
-        if let Err(err) = recv_ack(self.fd.as_raw_fd(), seq) {
+        if let Err(err) = self.recv_ack(seq, deadline) {
             let listing = if err.raw_os_error() == Some(libc::EPERM) {
                 std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue").ok()
             } else {
@@ -442,22 +439,25 @@ impl NfqSocket {
         params[4] = NFQNL_COPY_PACKET;
         b.put_attr(NFQA_CFG_PARAMS, &params);
         b.put_u32_be(NFQA_CFG_QUEUE_MAXLEN, queue_maxlen);
-        // Do not set NFQA_CFG_F_FAIL_OPEN: a full queue must drop rather than leak
-        // unmodified HTTP User-Agents. The managed nft rules also omit queue bypass,
-        // so an absent listener fails closed during startup, restart, and crashes.
+        // NFQA_CFG_F_FAIL_OPEN stays clear: a full bound queue drops packets.
+        // nft queue bypass only applies when no listener is bound.
         let flags = NFQA_CFG_F_CONNTRACK;
         b.put_u32_be(NFQA_CFG_FLAGS, flags);
         b.put_u32_be(NFQA_CFG_MASK, flags);
         let msg = b.finish();
         send_to_kernel(self.fd.as_raw_fd(), msg)?;
-        recv_ack(self.fd.as_raw_fd(), seq)?;
+        self.recv_ack(seq, deadline)?;
 
         Ok(())
     }
 
     /// Receives the next datagram from the NFQUEUE socket and invokes `handler` for each packet message.
     /// Returns `Ok(true)` if data was processed, `Ok(false)` on receive timeout/EINTR.
-    pub fn recv_batch<F>(&mut self, mut handler: F) -> io::Result<bool>
+    pub fn recv_batch<F>(
+        &mut self,
+        mut handler: F,
+        stats: &crate::RuntimeStats,
+    ) -> Result<bool, QueueError>
     where
         F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
     {
@@ -478,14 +478,14 @@ impl NfqSocket {
             {
                 return Ok(false);
             }
-            return Err(err);
+            return Err(QueueError::Receive(err));
         }
         let total_len = n as usize;
         if total_len > self.recv_buf.len() {
-            return Err(io::Error::new(
+            return Err(QueueError::Receive(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversized NFQUEUE netlink datagram",
-            ));
+            )));
         }
         let mut offset = 0usize;
 
@@ -497,41 +497,49 @@ impl NfqSocket {
                 self.recv_buf[offset + 3],
             ]) as usize;
             if nlmsg_len < 20 || nlmsg_len > total_len - offset {
-                break;
+                return Err(QueueError::Receive(io::ErrorKind::InvalidData.into()));
             }
             let nlmsg_type =
                 u16::from_ne_bytes([self.recv_buf[offset + 4], self.recv_buf[offset + 5]]);
 
             if nlmsg_type == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET) {
-                if let Some(view) =
+                let view =
                     parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20)
-                {
-                    let pkt_id = view.packet_id;
-                    let payload_range = view.payload_range;
-                    if !view.complete_payload(&self.recv_buf) {
-                        // Accepting an incomplete copy could leak UA; replacing
-                        // it would truncate the kernel skb. Neither is safe.
-                        self.send_verdict(pkt_id, NF_DROP, None, None)?;
-                        offset += nlmsg_align(nlmsg_len);
-                        continue;
-                    }
-                    let (drop_pkt, new_ct_mark, modified_len) =
-                        handler(&mut self.recv_buf[..], view);
-
-                    let mod_range =
-                        modified_len.and_then(|len| replacement_range(payload_range, len));
-                    let drop_pkt = drop_pkt || (modified_len.is_some() && mod_range.is_none());
-                    let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
-                    self.send_verdict(
-                        pkt_id,
-                        verdict,
-                        new_ct_mark,
-                        if drop_pkt { None } else { mod_range },
-                    )?;
+                        .ok_or_else(|| QueueError::Receive(io::ErrorKind::InvalidData.into()))?;
+                let pkt_id = view.packet_id;
+                let payload_range = view.payload_range;
+                if !view.complete_payload(&self.recv_buf) {
+                    // Accepting an incomplete copy could leak UA; replacing
+                    // it would truncate the kernel skb. Neither is safe.
+                    self.send_verdict(pkt_id, NF_DROP, None, None)
+                        .map_err(QueueError::Verdict)?;
+                    stats
+                        .verdicts_sent
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    offset += nlmsg_align(nlmsg_len);
+                    continue;
                 }
+                let (drop_pkt, new_ct_mark, modified_len) = handler(&mut self.recv_buf[..], view);
+
+                let mod_range = modified_len.and_then(|len| replacement_range(payload_range, len));
+                let drop_pkt = drop_pkt || (modified_len.is_some() && mod_range.is_none());
+                let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
+                self.send_verdict(
+                    pkt_id,
+                    verdict,
+                    new_ct_mark,
+                    if drop_pkt { None } else { mod_range },
+                )
+                .map_err(QueueError::Verdict)?;
+                stats
+                    .verdicts_sent
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
             offset += nlmsg_align(nlmsg_len);
+        }
+        if offset < total_len {
+            return Err(QueueError::Receive(io::ErrorKind::InvalidData.into()));
         }
         Ok(true)
     }

@@ -116,6 +116,78 @@ impl UaSampleTable {
     }
 }
 
+pub(crate) mod counters {
+    //! Maintain 64-bit telemetry even on routers without native 64-bit atomics.
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_has_atomic = "64")]
+    pub(crate) type StatCounter = std::sync::atomic::AtomicU64;
+
+    #[cfg(any(test, not(target_has_atomic = "64")))]
+    #[derive(Default)]
+    pub(crate) struct LockedCounter(std::sync::Mutex<u64>);
+
+    #[cfg(not(target_has_atomic = "64"))]
+    pub(crate) type StatCounter = LockedCounter;
+
+    #[cfg(any(test, not(target_has_atomic = "64")))]
+    impl LockedCounter {
+        pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
+            *self.0.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        pub(crate) fn fetch_add(&self, delta: u64, _: std::sync::atomic::Ordering) -> u64 {
+            let mut value = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = *value;
+            *value = previous.wrapping_add(delta);
+            previous
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct RateLimit(Option<Instant>);
+
+    impl RateLimit {
+        pub(crate) fn allow(&mut self) -> bool {
+            if self
+                .0
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(10))
+            {
+                return false;
+            }
+            self.0 = Some(Instant::now());
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        #[test]
+        fn counters_cross_the_32_bit_boundary() {
+            let native = StatCounter::default();
+            let fallback = LockedCounter::default();
+            for delta in [u64::from(u32::MAX), 2] {
+                native.fetch_add(delta, Relaxed);
+                fallback.fetch_add(delta, Relaxed);
+            }
+            assert_eq!(native.load(Relaxed), 4_294_967_297);
+            assert_eq!(fallback.load(Relaxed), 4_294_967_297);
+        }
+
+        #[test]
+        fn repeated_logs_are_suppressed_until_cooldown() {
+            let mut limiter = RateLimit::default();
+            assert!(limiter.allow());
+            assert!(!limiter.allow());
+            limiter.0 = limiter.0.map(|last| last - Duration::from_secs(11));
+            assert!(limiter.allow());
+        }
+    }
+}
+
 pub struct NfqSnapshot {
     pub packets_seen: u64,
     pub l0_empty: u64,
@@ -133,6 +205,13 @@ pub struct NfqSnapshot {
     pub desync_reordered: u64,
     pub desync_injected: u64,
     pub ct_destroyed: u64,
+    pub verdicts_sent: u64,
+    pub startup_accepted: u64,
+    pub receive_errors: u64,
+    pub verdict_errors: u64,
+    pub ct_overruns: u64,
+    pub ct_truncated: u64,
+    pub ct_receive_errors: u64,
 }
 
 #[derive(Default)]
@@ -151,6 +230,7 @@ pub struct EbpfSnapshot {
 }
 
 pub struct StatsMeta<'a> {
+    pub stopping: bool,
     pub uptime_s: u64,
     pub pid: u32,
     pub queue_start: u16,
@@ -199,9 +279,13 @@ pub fn render_stats_json(
         meta.uptime_s, meta.pid, meta.queue_start, meta.queues
     );
     push_json_escaped(&mut out, meta.ua_mode);
+    out.push_str(",\"state\":");
+    push_json_escaped(&mut out, if meta.stopping { "stopping" } else { "running" });
+    out.push_str(",\"ebpf_direction\":");
+    push_json_escaped(&mut out, if ebpf.attached { &ebpf.dir } else { "none" });
     let _ = write!(
         out,
-        ",\"active_sessions\":{},\"nfq\":{{\"packets_seen\":{},\"l0_empty\":{},\"l1_hits\":{},\"not_http\":{},\"keepalive\":{},\"close_offload\":{},\"ua_rewritten\":{},\"l3_mutated\":{},\"ttl_rewritten\":{},\"ipid_zeroed\":{},\"tcp_ts_cleared\":{},\"tcp_win_rewritten\":{},\"quic_blocked\":{},\"desync_reordered\":{},\"desync_injected\":{},\"ct_destroyed\":{}}},\"ebpf\":{{\"attached\":{},\"iface\":",
+        ",\"active_sessions\":{},\"nfq\":{{\"packets_seen\":{},\"l0_empty\":{},\"l1_hits\":{},\"not_http\":{},\"keepalive\":{},\"close_offload\":{},\"ua_rewritten\":{},\"l3_mutated\":{},\"ttl_rewritten\":{},\"ipid_zeroed\":{},\"tcp_ts_cleared\":{},\"tcp_win_rewritten\":{},\"quic_blocked\":{},\"desync_reordered\":{},\"desync_injected\":{},\"ct_destroyed\":{},\"verdicts_sent\":{},\"startup_accepted\":{},\"receive_errors\":{},\"verdict_errors\":{},\"ct_overruns\":{},\"ct_truncated\":{},\"ct_receive_errors\":{}}},\"ebpf\":{{\"attached\":{},\"iface\":",
         meta.active_sessions,
         nfq.packets_seen,
         nfq.l0_empty,
@@ -219,6 +303,14 @@ pub fn render_stats_json(
         nfq.desync_reordered,
         nfq.desync_injected,
         nfq.ct_destroyed,
+        nfq.verdicts_sent,
+        nfq.startup_accepted,
+        nfq.receive_errors,
+        nfq.verdict_errors,
+        nfq.ct_overruns,
+        nfq.ct_truncated,
+        nfq.ct_receive_errors,
+
         if ebpf.attached { "true" } else { "false" }
     );
     push_json_escaped(&mut out, &ebpf.iface);
@@ -375,6 +467,7 @@ mod tests {
     #[test]
     fn render_stats_json_produces_valid_structure() {
         let meta = StatsMeta {
+            stopping: false,
             uptime_s: 42,
             pid: 1234,
             queue_start: 10010,
@@ -399,6 +492,13 @@ mod tests {
             desync_reordered: 0,
             desync_injected: 0,
             ct_destroyed: 12,
+            verdicts_sent: 0,
+            startup_accepted: 0,
+            receive_errors: 0,
+            verdict_errors: 0,
+            ct_overruns: 0,
+            ct_truncated: 0,
+            ct_receive_errors: 0,
         };
         let ebpf = EbpfSnapshot {
             attached: true,
@@ -421,6 +521,20 @@ mod tests {
         }];
         let json = render_stats_json(1_700_000_001, &meta, &nfq, &ebpf, &samples);
         assert!(json.contains("\"ts\":1700000001,\"uptime_s\":42"));
+        assert!(json.contains("\"state\":\"running\""));
+        assert!(json.contains("\"ebpf_direction\":\"ingress\""));
+        let stopped = render_stats_json(
+            1,
+            &StatsMeta {
+                stopping: true,
+                ..meta
+            },
+            &nfq,
+            &EbpfSnapshot::default(),
+            &[],
+        );
+        assert!(stopped.contains("\"state\":\"stopping\""));
+        assert!(stopped.contains("\"ebpf_direction\":\"none\""));
         assert!(json.contains("\"last_seen\":1700000000"));
         assert!(json.contains("\"ua_rewritten\":10"));
         assert!(json.contains("\"packets_seen\":5100"));

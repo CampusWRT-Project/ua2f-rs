@@ -8,12 +8,12 @@ import sys
 
 
 MAPS = {
-    # map type, key size, value size, maximum entries
-    "FLOW_DESYNC": (9, 4, 4, 4096),
-    "PKT_CONFIG": (6, 4, 40, 1),
-    "SCRATCH": (6, 4, 264, 1),
-    "STATS": (6, 4, 88, 1),
-    "UA_TEMPLATE": (6, 4, 268, 1),
+    # map type, key size, value size, maximum entries, flags, id, pinning
+    "FLOW_DESYNC": (9, 4, 4, 4096, 0, 0, 0),
+    "PKT_CONFIG": (6, 4, 40, 1, 0, 0, 0),
+    "SCRATCH": (6, 4, 264, 1, 0, 0, 0),
+    "STATS": (6, 4, 88, 1, 0, 0, 0),
+    "UA_TEMPLATE": (6, 4, 268, 1, 0, 0, 0),
 }
 
 
@@ -46,7 +46,7 @@ def verify(path: Path) -> None:
             if kind != "OBJECT" or size != "28" or offset % 28 or offset + 28 > length:
                 raise ValueError(f"invalid map symbol {name}")
             offsets.add(offset)
-            found[name] = struct.unpack_from("<4I", data, start + offset)
+            found[name] = struct.unpack_from("<7I", data, start + offset)
     if not has_entry or found != MAPS or len(offsets) != len(MAPS) or length != 28 * len(MAPS):
         raise ValueError(f"unexpected classifier or map ABI in {path}: {found}")
     print(f"{path}: verified uarf_tc_fastpath and {len(found)} maps")

@@ -76,6 +76,7 @@ struct Config {
     split_delay_us: u64,
     timeout: Duration,
     stats_enabled: bool,
+    sync_window: bool,
     json: bool,
 }
 
@@ -282,6 +283,7 @@ fn print_usage() {
     eprintln!("  --ua-prefix <STR>        User-Agent prefix (mode-specific default)");
     eprintln!("  --split-delay-us <N>     Optional delay between split writes (default: 0)");
     eprintln!("  --timeout-ms <N>         Socket timeout in ms (default: 15000)");
+    eprintln!("  --sync-window            Pause at timed boundaries for router snapshots");
     eprintln!("  --no-stats               Skip /__reset and /__stats calls");
     eprintln!("  --json                   Output machine-readable JSON");
 }
@@ -299,6 +301,7 @@ fn parse_args() -> Config {
     let mut split_delay_us: u64 = 0;
     let mut timeout_ms: u64 = 15000;
     let mut stats_enabled = true;
+    let mut sync_window = false;
     let mut json = false;
 
     let mut i = 1;
@@ -366,6 +369,7 @@ fn parse_args() -> Config {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| std::process::exit(2));
             }
+            "--sync-window" => sync_window = true,
             "--no-stats" => stats_enabled = false,
             "--json" => json = true,
             "--help" | "-h" => {
@@ -407,8 +411,25 @@ fn parse_args() -> Config {
         split_delay_us,
         timeout: Duration::from_millis(timeout_ms.max(100)),
         stats_enabled,
+        sync_window,
         json,
     }
+}
+
+/// Keep workers parked while the parent samples the router. The second
+/// handshake also excludes the client's final stats request from the window.
+fn snapshot_boundary(phase: &str) -> io::Result<()> {
+    println!("{phase}");
+    io::stdout().flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    if response.trim() != "continue" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "router snapshot failed",
+        ));
+    }
+    Ok(())
 }
 
 fn main() -> io::Result<()> {
@@ -523,11 +544,17 @@ fn main() -> io::Result<()> {
         }
     }
 
+    if cfg.sync_window {
+        snapshot_boundary("ready")?;
+    }
     // Release all workers into timed phase
     let t0 = Instant::now();
     bar_start_timed.wait();
     bar_end_timed.wait();
     let duration_sec = t0.elapsed().as_secs_f64().max(1e-9);
+    if cfg.sync_window {
+        snapshot_boundary("done")?;
+    }
 
     let mut total_ok: u64 = 0;
     let mut total_errors: u64 = 0;

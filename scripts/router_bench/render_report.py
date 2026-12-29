@@ -10,6 +10,30 @@ import sys
 from pathlib import Path
 
 
+def queue_deltas(before: str, after: str) -> dict:
+    """Decode NFQUEUE id sequence and both drop counters as wrapping u32."""
+    def parse(snapshot):
+        queues = {}
+        for line in snapshot.splitlines():
+            if line.startswith("QUEUE:"):
+                number, port, dropped, user_dropped, sequence = map(int, line.split()[1:])
+                queues[number] = (port, sequence, dropped, user_dropped)
+        if set(queues) != set(range(10010, 10014)):
+            raise ValueError("missing NFQUEUE sample")
+        return queues
+
+    start, end = parse(before), parse(after)
+    result = {}
+    for number, values in start.items():
+        if values[0] != end[number][0]:
+            raise ValueError(f"NFQUEUE {number} owner changed")
+        result[number] = {
+            name: (end[number][i] - values[i]) % (1 << 32)
+            for i, name in enumerate(("packets", "dropped", "user_dropped"), start=1)
+        }
+    return result
+
+
 def parse_proc_stat_cpu(line: str):
     """Parse first 'cpu ...' line from /proc/stat -> tuple of 8 ints."""
     parts = line.strip().split()
@@ -197,7 +221,7 @@ def cmd_render(args):
     )
 
     md.append("## 一、 模式启动、加载耗时、内存、iperf3 与内核/用户态统计汇总\n")
-    md.append("| 模式 | eBPF TCX 挂载 | 启动至挂载观测耗时 | 峰值内存 (RSS/HWM) | `iperf3 -P 4` | `conntrack OFFLOAD` | eBPF `seen / ua_rewritten / fallback` | NFQ `ua_rewritten / desync_reord / inj` |")
+    md.append("| 模式 | eBPF TCX 挂载 | 启动至挂载观测耗时 | 峰值内存 (RSS/HWM) | `iperf3 -P 4` | `OFFLOAD 峰值（软件 / 硬件）` | eBPF `seen / ua_rewritten / fallback` | NFQ `ua_rewritten / desync_reord / inj` |")
     md.append("| :--- | :---: | ---: | :---: | ---: | :---: | :---: | :---: |")
 
     for m in mode_order:
@@ -225,6 +249,9 @@ def cmd_render(args):
         ipf_str = fmt_num(ipf.get("mbps"), 2, " Mbps")
         off_str = str(ipf.get("conntrack_offload_peak")) if ipf.get("conntrack_offload_peak") is not None else "—"
 
+        if "software_offload" in ipf:
+            off_str = f"{ipf['software_offload']['peak']} / {ipf['hardware_offload']['peak']}"
+
         logs = d.get("logs") or {}
         es = logs.get("ebpf_tc_stats")
         ss = logs.get("shutdown_stats")
@@ -249,8 +276,8 @@ def cmd_render(args):
         } - {None}
         suffix = f" ({next(iter(concurrency))}c)" if len(concurrency) == 1 else ""
         md.append(f"### {wk_title}{suffix}\n")
-        md.append("| 模式 | Req/s | Mbps | Avg / P50 / P95 / P99 (ms) | Err | 进程 CPU% | 整机 CPU% (SoftIRQ%) | RSS / HWM | UA 改写率 |")
-        md.append("| :--- | ---: | ---: | :---: | ---: | ---: | :---: | :---: | :---: |")
+        md.append("| 模式 | Req/s | Mbps | Avg / P50 / P95 / P99 (ms) | Err | 进程 CPU% | 整机 CPU% (SoftIRQ%) | RSS / HWM | UA 改写率 | NFQUEUE 包数 / 队列丢包 / 用户态丢包 |")
+        md.append("| :--- | ---: | ---: | :---: | ---: | ---: | :---: | :---: | :---: | :--- |")
         for m in mode_order:
             if m not in modes_data:
                 continue
@@ -265,6 +292,10 @@ def cmd_render(args):
                 if lat
                 else "—"
             )
+            queue_text = "<br>".join(
+                f"{number} → {q['packets']} / {q['dropped']} / {q['user_dropped']}"
+                for number, q in sorted(wk.get("queues", {}).items())
+            ) or "—"
             p_cpu = fmt_num(cpu.get("proc_cpu_pct"), 2, "%")
             if cpu.get("sys_cpu_pct") is not None:
                 s_cpu = f"{cpu['sys_cpu_pct']:.1f}% ({cpu.get('sys_softirq_pct', 0.0):.1f}%)"
@@ -272,7 +303,7 @@ def cmd_render(args):
                 s_cpu = "—"
             md.append(
                 f"| {MODE_LABELS.get(m, m)} | {fmt_num(cli.get('req_per_sec'), 1)} | {fmt_num(cli.get('mbps'), 2)} | "
-                f"{lat_str} | {cli.get('errors', '—')} | {p_cpu} | {s_cpu} | {fmt_mem(cpu)} | {fmt_ua(cli.get('server_stats'))} |"
+                f"{lat_str} | {cli.get('errors', '—')} | {p_cpu} | {s_cpu} | {fmt_mem(cpu)} | {fmt_ua(cli.get('server_stats'))} | {queue_text} |"
             )
         md.append("")
 

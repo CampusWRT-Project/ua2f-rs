@@ -82,7 +82,7 @@ fi
 
 
 if [ -z "$BIN_PATH" ]; then
-  BIN_PATH="$ROOT/target/$TARGET/release/uarf-core"
+  BIN_PATH="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/uarf-core"
 fi
 
 if [ ! -f "$BIN_PATH" ]; then
@@ -97,14 +97,11 @@ case "$TARGET" in
 esac
 
 if [ "$NO_EBPF" -eq 0 ] && [ -z "$EBPF_PATH" ]; then
-  DEFAULT_EBPF="$ROOT/uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf"
-  if [ -f "$DEFAULT_EBPF" ]; then
-    EBPF_PATH="$DEFAULT_EBPF"
-  fi
+  EBPF_PATH="${CARGO_TARGET_DIR:-$ROOT/uarf-ebpf/target}/bpfel-unknown-none/release/uarf-ebpf"
 fi
 
-if [ "$NO_EBPF" -eq 0 ] && [ -n "$EBPF_PATH" ] && [ ! -f "$EBPF_PATH" ]; then
-  echo "Error: uarf-ebpf object not found at $EBPF_PATH" >&2
+if [ "$NO_EBPF" -eq 0 ] && [ ! -s "$EBPF_PATH" ]; then
+  echo "Error: missing eBPF object at $EBPF_PATH. Supply --ebpf PATH or --no-ebpf." >&2
   exit 1
 fi
 
@@ -148,7 +145,12 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 
 # Normalize nested IPKs and standalone bundles, including staging directory modes.
 umask 022
-SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}"
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+  if [ ! -e "$ROOT/.git" ] || ! SOURCE_DATE_EPOCH="$(git -C "$ROOT" log -1 --format=%ct)"; then
+    echo "Error: set SOURCE_DATE_EPOCH to the release timestamp (Unix seconds) when packaging exported sources." >&2
+    exit 1
+  fi
+fi
 [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "Invalid SOURCE_DATE_EPOCH" >&2; exit 1; }
 export SOURCE_DATE_EPOCH LC_ALL=C
 TAR_OPTS=(--format=gnu --numeric-owner --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH")
@@ -165,7 +167,7 @@ BUNDLE_DIR="$TMP_ROOT/$BUNDLE_NAME"
 mkdir -p "$BUNDLE_DIR/openwrt"
 
 install -m 0755 "$BIN_PATH" "$BUNDLE_DIR/uarf-core"
-if [ "$NO_EBPF" -eq 0 ] && [ -n "$EBPF_PATH" ]; then
+if [ "$NO_EBPF" -eq 0 ]; then
   install -m 0644 "$EBPF_PATH" "$BUNDLE_DIR/uarf-ebpf"
 fi
 install -m 0755 "$INIT_SCRIPT" "$BUNDLE_DIR/openwrt/uarf.init"
@@ -185,7 +187,7 @@ build_ipk() {
 
   mkdir -p "$data_dir/usr/bin" "$data_dir/etc/init.d" "$data_dir/etc/config" "$data_dir/etc/hotplug.d/iface" "$ctrl_dir"
   install -m 0755 "$BIN_PATH" "$data_dir/usr/bin/uarf-core"
-  if [ "$NO_EBPF" -eq 0 ] && [ -n "$EBPF_PATH" ]; then
+  if [ "$NO_EBPF" -eq 0 ]; then
     mkdir -p "$data_dir/usr/lib/uarf"
     install -m 0644 "$EBPF_PATH" "$data_dir/usr/lib/uarf/uarf-ebpf"
   fi
