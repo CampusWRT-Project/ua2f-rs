@@ -1,11 +1,45 @@
 'use strict';
 import { readfile, access } from 'fs';
 
-function receipt(path, role, now) {
+function boot_ms() {
+    let parts = match(readfile('/proc/uptime', 64), /^([0-9]+)\.([0-9]{1,2}) /);
+    if (!parts)
+        return null;
+    return int(parts[1]) * 1000 + int(parts[2]) * (length(parts[2]) == 1 ? 100 : 10);
+}
+
+function observed_ms(stamps) {
+    let now = boot_ms();
+    if (now == null)
+        return null;
+    let latest = 0;
+    for (let i = 0; i < length(stamps); i++) {
+        let stamp = stamps[i];
+        if (stamp == null)
+            continue;
+        if (type(stamp) != 'int' || stamp < 0)
+            return null;
+        if (stamp > latest)
+            latest = stamp;
+    }
+    // /proc/uptime truncates CLOCK_BOOTTIME to centiseconds. Retry only the clock.
+    if (latest > now) {
+        if (latest - now >= 10)
+            return null;
+        sleep(15);
+        now = boot_ms();
+    }
+    return now != null && latest <= now ? now : null;
+}
+
+function read_receipt(path) {
     let raw = readfile(path, 4097);
     if (!raw || length(raw) > 4096)
         return null;
-    let r = json(raw);
+    return json(raw);
+}
+
+function receipt(r, role, now) {
     if (type(r) != 'object' || r.schema_version !== 1 || r.owner !== 'ua2f-rs' ||
         r.role !== role || r.boot_id !== trim(readfile('/proc/sys/kernel/random/boot_id', 64)) ||
         type(r.pid) != 'int' || r.pid < 1 || type(r.start_ticks) != 'int' ||
@@ -17,7 +51,7 @@ function receipt(path, role, now) {
         type(r.queues) != 'int' || r.queues < 1 || r.queues > (role == 'single' ? 4 : 2))
         return null;
     let stat = readfile('/proc/' + r.pid + '/stat', 1024);
-    if (!stat || int(split(stat, ' ')[21]) !== r.start_ticks)
+    if (!stat || int(split(replace(stat, /^.*\) /, ''), ' ')[19]) !== r.start_ticks)
         return null;
     return {
         generation: r.applied_generation, operation: r.operation_id,
@@ -30,13 +64,21 @@ function receipt(path, role, now) {
 function summary() {
     let unavailable = { schema_version: 2, state: 'unknown', reason: 'unverified' };
     try {
-        let now = int(+split(readfile('/proc/uptime', 64), ' ')[0] * 1000);
         let managed = access('/tmp/campusguard/active_mode');
         let base = '/tmp/campusguard/uarf_status';
         let dual = managed && trim(readfile('/tmp/campusguard/active_mode', 64)) == 'dual_split';
-        let a = dual ? receipt(base + '_pc.json', 'pc', now) :
-            receipt(managed ? base + '.json' : '/var/run/uarf/status.json', 'single', now);
-        let b = dual ? receipt(base + '_mb.json', 'mb', now) : null;
+        let first = read_receipt(dual ? base + '_pc.json' : managed ? base + '.json' : '/var/run/uarf/status.json');
+        let second = dual ? read_receipt(base + '_mb.json') : null;
+        if (!first || (dual && !second))
+            return unavailable;
+        let now = observed_ms([
+            first.verified_ms, first.monotonic_ms, first.instance_start_ms,
+            second?.verified_ms, second?.monotonic_ms, second?.instance_start_ms
+        ]);
+        if (now == null)
+            return unavailable;
+        let a = receipt(first, dual ? 'pc' : 'single', now);
+        let b = dual ? receipt(second, 'mb', now) : null;
         if (!a || (dual && (!b || a.generation !== b.generation || a.operation !== b.operation)))
             return unavailable;
         let order = ['normal', 'recovering', 'unknown', 'conserve', 'critical'];

@@ -169,25 +169,37 @@ test('reader ACL allows only the redacted method', () => {
   assert.doesNotMatch(source, /callServiceList|service.*list/i);
 });
 
-test('summary_v2 returns only bounded aggregate health or an unavailable v2 record', () => {
+const single = '/var/run/uarf/status.json';
+const pc = '/tmp/campusguard/uarf_status_pc.json';
+const mb = '/tmp/campusguard/uarf_status_mb.json';
+const unknown = {schema_version: 2, state: 'unknown', reason: 'unverified'};
+
+function loadSummary(nextUptime) {
   // Run the packaged handler with adapters for its ucode builtins and private files.
   const handler = fs.readFileSync(path.join(rpcRoot, 'ucode/luci.uarf'), 'utf8')
     .replace(/^import .* from 'fs';$/m, '');
   const files = new Map([
     ['/proc/sys/kernel/random/boot_id', 'current\n'],
     ['/proc/uptime', '123.0 0'],
-    ['/proc/123/stat', '0 '.repeat(21) + '456'],
+    ['/proc/123/stat', '123 (uarf ) worker) S ' + '0 '.repeat(18) + '456 0\n'],
   ]);
+  const events = [];
   const rpc = vm.runInNewContext('(function() {\n' + handler + '\n})()', {
     access: file => files.has(file),
-    readfile: (file, limit) => files.get(file)?.slice(0, limit),
+    readfile: (file, limit) => {
+      if ([single, pc, mb, '/proc/uptime'].includes(file)) events.push(file);
+      return files.get(file)?.slice(0, limit);
+    },
+    sleep: ms => {
+      events.push(ms);
+      files.set('/proc/uptime', nextUptime);
+    },
+    match: (s, re) => s.match(re), replace: (s, re, to) => s.replace(re, to),
     json: JSON.parse, int: n => Math.trunc(Number(n)), length: s => s.length,
     type: value => Number.isInteger(value) ? 'int' : typeof value,
     trim: s => s.trim(), split: (s, sep) => s.split(sep), index: (a, x) => a.indexOf(x),
   });
   const summary = () => JSON.parse(JSON.stringify(rpc['luci.uarf'].summary_v2.call()));
-  const unknown = {schema_version: 2, state: 'unknown', reason: 'unverified'};
-  assert.deepEqual(summary(), unknown);
   const receipt = {
     schema_version: 1, owner: 'ua2f-rs', role: 'single', boot_id: 'current',
     pid: 123, start_ticks: 456, verified_ms: 122500, phase: 'applied', ready: true,
@@ -195,20 +207,84 @@ test('summary_v2 returns only bounded aggregate health or an unavailable v2 reco
     operation_id: 'a'.repeat(32), session_limit: 4096, queues: 2, pressure: 'normal',
     samples: ['PRIVATE'], target_ua: 'PRIVATE', token: 'PRIVATE',
   };
-  files.set('/var/run/uarf/status.json', JSON.stringify(receipt));
   const expected = {schema_version: 2, state: 'running', reason: 'ok', applied_generation: 3,
     age_ms: 500, pressure: 'normal', coverage_state: 'unknown', session_limit: 4096, queues: 2};
+  return {summary, files, events, receipt, expected};
+}
+
+test('summary_v2 returns only bounded aggregate health or an unavailable v2 record', () => {
+  const {summary, files, receipt, expected} = loadSummary();
+  assert.deepEqual(summary(), unknown);
+  files.set(single, JSON.stringify(receipt));
   assert.deepEqual(summary(), expected);
   files.set('/tmp/campusguard/active_mode', 'dual_split');
-  const pc = '/tmp/campusguard/uarf_status_pc.json';
-  const mb = '/tmp/campusguard/uarf_status_mb.json';
   files.set(pc, JSON.stringify({...receipt, role: 'pc'}));
   files.set(mb, JSON.stringify({...receipt, role: 'mb', pressure: 'critical'}));
   assert.deepEqual(summary(), {...expected, state: 'managed', pressure: 'critical',
     session_limit: 8192, queues: 4});
   for (const invalid of [{queues: 3}, {session_limit: 4097}, {operation_id: 'b'.repeat(32)},
+    {applied_generation: 4}, {boot_id: 'previous'}, {pid: 124}, {start_ticks: 455},
     {verified_ms: 113000}, {samples: ['x'.repeat(4097)]}]) {
     files.set(mb, JSON.stringify({...receipt, role: 'mb', ...invalid}));
     assert.deepEqual(summary(), unknown);
+  }
+});
+
+test('summary_v2 parses uptime exactly and accepts a spaced process name', () => {
+  for (const [uptime, verified_ms, age_ms] of [
+    ['123.4 0', 123400, 0], ['123.45 0', 123449, 1],
+    ['2.01 0', 2010, 0], ['123.00 0', 113001, 9999],
+  ]) {
+    const {summary, files, events, receipt, expected} = loadSummary();
+    files.set('/proc/uptime', uptime);
+    files.set(single, JSON.stringify({...receipt, verified_ms}));
+    assert.deepEqual(summary(), {...expected, age_ms});
+    assert.deepEqual(events, [single, '/proc/uptime']);
+  }
+});
+
+test('summary_v2 retries only uptime once for 1–9 ms leads on the same receipt', () => {
+  for (let lead = 1; lead < 10; lead++) {
+    const {summary, files, events, receipt, expected} = loadSummary('123.01 0');
+    files.set(single, JSON.stringify({...receipt, verified_ms: 123000 + lead}));
+    assert.deepEqual(summary(), {...expected, age_ms: 10 - lead});
+    assert.deepEqual(events, [single, '/proc/uptime', 15, '/proc/uptime']);
+  }
+});
+
+test('summary_v2 rejects future, expired and unreadable timestamps without extra retries', () => {
+  for (const [verified_ms, next, retry] of [
+    [123010, '123.02 0', false], [123011, '123.02 0', false],
+    [123009, '123.00 0', true], [123001, 'invalid', true], [123001, null, true],
+    [113000, '123.02 0', false], [112999, '123.02 0', false],
+  ]) {
+    const {summary, files, events, receipt} = loadSummary(next);
+    files.set(single, JSON.stringify({...receipt, verified_ms}));
+    assert.deepEqual(summary(), unknown);
+    assert.deepEqual(events, [single, '/proc/uptime', ...(retry ? [15, '/proc/uptime'] : [])]);
+  }
+});
+
+test('summary_v2 uses one observation for both roles and checks the oldest age after retry', () => {
+  for (const stamp of ['verified_ms', 'monotonic_ms', 'instance_start_ms']) {
+    const {summary, files, events, receipt, expected} = loadSummary('123.01 0');
+    files.set('/tmp/campusguard/active_mode', 'dual_split');
+    files.set(pc, JSON.stringify({...receipt, role: 'pc'}));
+    files.set(mb, JSON.stringify({...receipt, role: 'mb', [stamp]: 123008}));
+    assert.deepEqual(summary(), {...expected, state: 'managed', age_ms: 510,
+      session_limit: 8192, queues: 4});
+    assert.deepEqual(events, [pc, mb, '/proc/uptime', 15, '/proc/uptime']);
+
+    files.set('/proc/uptime', '123.00 0');
+    files.set(pc, JSON.stringify({...receipt, role: 'pc', verified_ms: 113010}));
+    assert.deepEqual(summary(), unknown);
+
+    // The later stamp must veto a retry even if the first role only leads by 1 ms.
+    events.length = 0;
+    files.set('/proc/uptime', '123.00 0');
+    files.set(pc, JSON.stringify({...receipt, role: 'pc', verified_ms: 123001}));
+    files.set(mb, JSON.stringify({...receipt, role: 'mb', [stamp]: 123010}));
+    assert.deepEqual(summary(), unknown);
+    assert.deepEqual(events, [pc, mb, '/proc/uptime']);
   }
 });
