@@ -321,6 +321,41 @@ impl Controller {
     }
 }
 
+// A leading indicator only. Never consumed by Controller or Signal.
+#[derive(Default)]
+pub struct Backlog {
+    depths: [u32; 5],
+    count: u8,
+    rising: u8,
+}
+impl Backlog {
+    pub fn sample(&mut self, depth: u32, limit: u32, delta: u64) {
+        if depth == 0 || delta == 0 {
+            *self = Self::default();
+            return;
+        }
+        let draining = depth < self.depths[4];
+        self.depths.rotate_left(1);
+        self.depths[4] = depth.min(limit);
+        self.count = self.count.saturating_add(1);
+        // 10 * (mean2 - mean5), in queue slots. Grants cap limit at 1024.
+        let recent = 5 * (self.depths[3] + self.depths[4]);
+        let prior = 2 * self.depths.iter().sum::<u32>();
+        self.rising = if !draining
+            && self.count >= 5
+            && depth >= (limit * 3).div_ceil(5)
+            && recent >= prior + limit
+        {
+            self.rising.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    pub fn warning(&self) -> bool {
+        self.rising >= 2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

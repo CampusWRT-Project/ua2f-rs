@@ -56,6 +56,8 @@ pub struct TcpStream {
     syn_seq: Option<u32>,
     next_seq: Option<u32>,
     verdict: FlowVerdict,
+    // False only when accumulated body gaps leave serial order ambiguous.
+    ordered: bool,
     /// Out-of-order TCP ranges already accepted strictly inside a `Content-Length` body.
     oob_body_ranges: SmallVec<[(u32, u32); MAX_OOB_BODY_RANGES]>,
 }
@@ -70,53 +72,57 @@ impl TcpStream {
             syn_seq: None,
             next_seq: None,
             verdict: FlowVerdict::NeedMore,
+            ordered: true,
             oob_body_ranges: SmallVec::new(),
         }
     }
 
-    fn record_oob_body_range(&mut self, start: u32, end: u32) -> bool {
-        for r in &mut self.oob_body_ranges {
-            let s_le_re = (start.wrapping_sub(r.1) as i32) <= 0;
-            let e_ge_rs = (end.wrapping_sub(r.0) as i32) >= 0;
-            if s_le_re && e_ge_rs {
-                if (start.wrapping_sub(r.0) as i32) < 0 {
-                    r.0 = start;
-                }
-                if (end.wrapping_sub(r.1) as i32) > 0 {
-                    r.1 = end;
-                }
-                return true;
-            }
-        }
-        if self.oob_body_ranges.len() >= MAX_OOB_BODY_RANGES {
+    // All stored endpoints are forward of the cursor by < 2^31 bytes.
+    // Keep a sorted, disjoint union. Merge before charging a new slot.
+    fn record_oob_body_range(&mut self, mut start: u32, mut end: u32) -> bool {
+        let Some(cursor) = self.next_seq else {
             return false;
+        };
+        let distance = |v: u32| v.wrapping_sub(cursor);
+        let ranges = &mut self.oob_body_ranges;
+        let i = ranges.partition_point(|&(_, e)| distance(e) < distance(start));
+        let mut j = i;
+        while let Some(&(a, b)) = ranges.get(j) {
+            if distance(a) > distance(end) {
+                break;
+            }
+            if distance(a) < distance(start) {
+                start = a;
+            }
+            if distance(b) > distance(end) {
+                end = b;
+            }
+            j += 1;
         }
-        self.oob_body_ranges.push((start, end));
+        if j == i {
+            if ranges.len() == MAX_OOB_BODY_RANGES {
+                return false;
+            }
+            ranges.insert(i, (start, end));
+        } else {
+            ranges[i] = (start, end);
+            ranges.drain(i + 1..j);
+        }
         true
     }
-
     fn drain_contiguous_oob_body(&mut self) {
-        while let Some(expected) = self.next_seq {
-            let mut progressed = false;
-            let mut idx = 0;
-            while idx < self.oob_body_ranges.len() {
-                let (s, e) = self.oob_body_ranges[idx];
-                if (s.wrapping_sub(expected) as i32) <= 0 {
-                    self.oob_body_ranges.swap_remove(idx);
-                    let advance = e.wrapping_sub(expected) as i32;
-                    if advance > 0 {
-                        let adv = advance as u32;
-                        self.dfa.advance_fixed_body(adv as u64);
-                        self.next_seq = Some(expected.wrapping_add(adv));
-                        progressed = true;
-                        break;
-                    }
-                } else {
-                    idx += 1;
-                }
-            }
-            if !progressed {
-                break;
+        let Some(expected) = self.next_seq else {
+            return;
+        };
+        let ranges = &mut self.oob_body_ranges;
+        let n = ranges.partition_point(|&(start, _)| start.wrapping_sub(expected) as i32 <= 0);
+        if n > 0 {
+            let end = ranges[n - 1].1;
+            ranges.drain(..n);
+            let advance = end.wrapping_sub(expected) as i32;
+            if advance > 0 {
+                self.dfa.advance_fixed_body(advance as u64);
+                self.next_seq = Some(end);
             }
         }
         if self.dfa.is_closed_offload() {
@@ -204,27 +210,7 @@ impl TcpStream {
             if (seq.wrapping_sub(first.seq) as i32) < 0 {
                 return None;
             }
-            let mut retained = self.history_spans.iter();
-            for record in &self.history {
-                for span in retained.by_ref().take(usize::from(record.span_count)) {
-                    let relative = record
-                        .seq
-                        .wrapping_add(u32::from(span.offset))
-                        .wrapping_sub(seq) as i32 as i64;
-                    let start = relative.max(0) as usize;
-                    let end = (relative + i64::from(span.len_minus_one) + 1)
-                        .min(old_len as i64)
-                        .max(0) as usize;
-                    if end > start {
-                        spans.push(UaSpan {
-                            offset: start,
-                            len: end - start,
-                            repl_offset: span.repl_offset as usize
-                                + (start as i64 - relative) as usize,
-                        });
-                    }
-                }
-            }
+            self.replay(seq, old_len, spans);
         }
         if overlap >= payload.len() {
             outcome.sequence = Sequence::Replay;
@@ -236,26 +222,111 @@ impl TcpStream {
             return None;
         }
         let new_seq = seq.wrapping_add(old_len as u32);
-        let mut fresh = SmallVec::<[UaSpan; 8]>::new();
-        self.verdict = self.dfa.feed(&payload[old_len..], &mut fresh);
+        let prefix = spans.len();
+        self.verdict = if prefix == 0 {
+            self.dfa.feed(&payload[old_len..], spans)
+        } else {
+            self.dfa.append(&payload[old_len..], spans)
+        };
         let len = payload.len() - old_len;
-        spans.extend(fresh.iter().map(|span| UaSpan {
-            offset: span.offset + old_len,
-            ..*span
-        }));
+        self.retain_segment(new_seq, len, &spans[prefix..]);
+        if old_len > 0 {
+            for span in &mut spans[prefix..] {
+                span.offset += old_len;
+            }
+        }
         outcome.fresh_len = len;
         outcome.sequence = if old_len == 0 {
             Sequence::Contiguous
         } else {
             Sequence::Overlap
         };
-        self.retain_segment(new_seq, len, &fresh);
         outcome.oversized = self.history.is_empty();
         self.next_seq = Some(seq.wrapping_add(payload.len() as u32));
         if !self.oob_body_ranges.is_empty() {
             self.drain_contiguous_oob_body();
         }
         Some(self.verdict)
+    }
+    fn replay(&self, seq: u32, old_len: usize, spans: &mut SmallVec<[UaSpan; 8]>) {
+        if self.history_spans.is_empty() {
+            return;
+        }
+        if self.ordered {
+            let (Some(first), Some(last)) = (self.history.front(), self.history.back()) else {
+                return;
+            };
+            if seq.wrapping_sub(last.seq) <= u32::from(last.len_minus_one) {
+                let from = self.history_spans.len() - usize::from(last.span_count);
+                self.clip(last, from, seq, old_len, spans);
+                return;
+            }
+            let start = seq.wrapping_sub(first.seq);
+            if u64::from(start) + old_len as u64 <= u64::from(first.len_minus_one) + 1 {
+                self.clip(first, 0, seq, old_len, spans);
+                return;
+            }
+            // A drained body gap contributes to serial distance but not
+            // history_bytes. Check the actual right edge before skipping
+            // clipping and walking both rings once in insertion order.
+            if start == 0
+                && old_len > last.seq.wrapping_sub(seq) as usize + usize::from(last.len_minus_one)
+            {
+                spans.reserve(self.history_spans.len());
+                let mut retained = self.history_spans.iter();
+                for record in &self.history {
+                    let base = record.seq.wrapping_sub(seq) as usize;
+                    for span in retained.by_ref().take(usize::from(record.span_count)) {
+                        spans.push(UaSpan {
+                            offset: base + usize::from(span.offset),
+                            len: usize::from(span.len_minus_one) + 1,
+                            repl_offset: span.repl_offset as usize,
+                        });
+                    }
+                }
+                return;
+            }
+        }
+        let mut from = 0;
+        for record in &self.history {
+            let relative = i64::from(record.seq.wrapping_sub(seq) as i32);
+            if self.ordered && relative >= old_len as i64 {
+                break;
+            }
+            if !self.ordered || relative + i64::from(record.len_minus_one) + 1 > 0 {
+                self.clip(record, from, seq, old_len, spans);
+            }
+            from += usize::from(record.span_count);
+        }
+    }
+    fn clip(
+        &self,
+        record: &RewriteRecord,
+        from: usize,
+        seq: u32,
+        old_len: usize,
+        spans: &mut SmallVec<[UaSpan; 8]>,
+    ) {
+        for span in self
+            .history_spans
+            .range(from..from + usize::from(record.span_count))
+        {
+            let relative = record
+                .seq
+                .wrapping_add(u32::from(span.offset))
+                .wrapping_sub(seq) as i32 as i64;
+            let start = relative.max(0) as usize;
+            let end = (relative + i64::from(span.len_minus_one) + 1)
+                .min(old_len as i64)
+                .max(0) as usize;
+            if end > start {
+                spans.push(UaSpan {
+                    offset: start,
+                    len: end - start,
+                    repl_offset: span.repl_offset as usize + (start as i64 - relative) as usize,
+                });
+            }
+        }
     }
     fn retain_segment(&mut self, seq: u32, len: usize, spans: &[UaSpan]) {
         // Never retain a partial record. An unrepresentable segment advances
@@ -279,6 +350,13 @@ impl TcpStream {
             };
             self.history_bytes -= usize::from(old.len_minus_one) + 1;
             self.history_spans.drain(..usize::from(old.span_count));
+        }
+        if let Some(first) = self.history.front() {
+            // A single drain is bounded by the checked half-space. Once
+            // multiple gaps exceed it, fall back to individual span clipping.
+            self.ordered &= u64::from(seq.wrapping_sub(first.seq)) + len as u64 <= i32::MAX as u64;
+        } else {
+            self.ordered = true;
         }
         for span in spans {
             self.history_spans.push_back(RewriteSpan {
@@ -497,6 +575,177 @@ mod tests {
         // Next request is parsed and rewritten cleanly.
         let out_next = rewrite(&mut stream, seq_next, next).unwrap();
         assert!(!out_next.windows(7).any(|w| w == b"Secret2"));
+    }
+    #[test]
+    fn every_body_bridge_order_matches_coverage_including_wrap() {
+        fn visit(order: &mut [u32], i: usize) {
+            if i < order.len() {
+                for j in i..order.len() {
+                    order.swap(i, j);
+                    visit(order, i + 1);
+                    order.swap(i, j);
+                }
+                return;
+            }
+            for cursor in [0, u32::MAX - 8] {
+                let mut s = TcpStream::new();
+                s.next_seq = Some(cursor);
+                let mut covered = [false; 20];
+                for (a, b) in order
+                    .iter()
+                    .map(|n| (*n, *n + 1))
+                    .chain([(3, 16), (3, 16), (18, 19)])
+                {
+                    assert!(s.record_oob_body_range(cursor.wrapping_add(a), cursor.wrapping_add(b)));
+                    covered[a as usize..b as usize].fill(true);
+                    let mut mask = [false; 20];
+                    for &(l, r) in &s.oob_body_ranges {
+                        mask[l.wrapping_sub(cursor) as usize..r.wrapping_sub(cursor) as usize]
+                            .fill(true);
+                    }
+                    assert_eq!(mask, covered);
+                }
+                assert_eq!(s.oob_body_ranges.len(), 2);
+                assert!(!s.oob_body_ranges.spilled());
+            }
+        }
+        visit(&mut [2, 4, 6, 8, 10, 12, 14, 16], 0);
+        let mut s = TcpStream::new();
+        let header = b"POST / HTTP/1.1\r\nContent-Length: 19\r\n\r\n";
+        let cursor = u32::MAX - 8;
+        rewrite(&mut s, cursor.wrapping_sub(header.len() as u32), header).unwrap();
+        for i in (2..=16).step_by(2) {
+            rewrite(&mut s, cursor.wrapping_add(i), b"x").unwrap();
+        }
+        assert_eq!(rewrite(&mut s, cursor.wrapping_add(18), b"x"), None);
+        rewrite(&mut s, cursor.wrapping_add(3), &[b'x'; 13]).unwrap();
+        rewrite(&mut s, cursor.wrapping_add(18), b"x").unwrap();
+        rewrite(&mut s, cursor, b"xx").unwrap();
+        assert_eq!(s.sequence_offset(cursor.wrapping_add(17)), Some(0));
+        rewrite(&mut s, cursor.wrapping_add(17), b"x").unwrap();
+        let req = b"GET / HTTP/1.1\r\nUser-Agent: secret\r\n\r\n";
+        let out = rewrite(&mut s, cursor.wrapping_add(19), req).unwrap();
+        assert!(out.windows(6).any(|w| w == b"Custom"));
+        assert_eq!(rewrite(&mut s, cursor.wrapping_add(19), req).unwrap(), out);
+    }
+
+    #[test]
+    fn shared_output_keeps_fresh_offsets_relative_and_replay_clipped() {
+        for n in [0, 1, 8, 9, 256, 257] {
+            let mut stream = TcpStream::new();
+            let mut spans = SmallVec::new();
+            let head = b"GET / HTTP/1.1\r\nUser-Agent: old\r\n";
+            stream.feed_segment(0, head, &mut spans).unwrap();
+            let mut body = b"User-Agent: xyz\r\n".repeat(n);
+            body.extend(b"\r\n");
+            let seq = head.len() as u32;
+            let overlap = [&head[head.len() - 4..], &body].concat();
+            stream.feed_segment(seq - 4, &overlap, &mut spans).unwrap();
+            assert_eq!(spans.len(), n + 1);
+            assert_eq!(spans[0], span(0, 2, 1));
+            for (i, s) in spans[1..].iter().enumerate() {
+                assert_eq!(*s, span(16 + 17 * i, 3, 0));
+            }
+            if n > 256 {
+                assert!(stream.feed_segment(seq, &body, &mut spans).is_none());
+            } else {
+                stream.feed_segment(seq, &body, &mut spans).unwrap();
+                assert_eq!(spans.len(), n);
+                for (i, s) in spans.iter().enumerate() {
+                    assert_eq!(*s, span(12 + 17 * i, 3, 0));
+                }
+            }
+            stream
+                .feed_segment(seq + body.len() as u32, head, &mut spans)
+                .unwrap();
+            assert_eq!(spans.len(), 1);
+        }
+    }
+
+    fn span(offset: usize, len: usize, repl_offset: usize) -> UaSpan {
+        UaSpan {
+            offset,
+            len,
+            repl_offset,
+        }
+    }
+
+    fn check_replay(s: &TcpStream, seq: u32, len: usize) {
+        let mut actual = SmallVec::new();
+        s.replay(seq, len, &mut actual);
+        let mut expected = Vec::new();
+        let mut spans = s.history_spans.iter();
+        for r in &s.history {
+            for a in spans.by_ref().take(usize::from(r.span_count)) {
+                let pos = r.seq.wrapping_add(a.offset.into()).wrapping_sub(seq) as i32;
+                let end = (pos + 1 + i32::from(a.len_minus_one)).min(len as i32);
+                if end > pos.max(0) {
+                    expected.push(UaSpan {
+                        offset: pos.max(0) as usize,
+                        len: (end - pos.max(0)) as usize,
+                        repl_offset: a.repl_offset as usize + (-pos).max(0) as usize,
+                    });
+                }
+            }
+        }
+        assert_eq!(actual.as_slice(), expected, "seq={seq} len={len}");
+    }
+
+    #[test]
+    fn every_replay_interval_matches_full_walk_across_wrap_and_gaps() {
+        let first = u32::MAX - 13;
+        for gap in [0, 5] {
+            let mut stream = TcpStream::new();
+            let mut cursor = first;
+            let spans = [span(0, 3, 7), span(4, 4, 11)];
+            for count in [2, 0, 1, 2] {
+                stream.retain_segment(cursor, 8, &spans[..count]);
+                cursor = cursor.wrapping_add(8 + gap);
+            }
+            let width = cursor.wrapping_sub(first);
+            for left in 0..width {
+                for right in left + 1..=width + 1 {
+                    check_replay(&stream, first.wrapping_add(left), (right - left) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_matches_full_walk_at_all_wrapped_record_edges() {
+        let mut s = TcpStream::new();
+        let mut cursor = u32::MAX - 2011;
+        for i in 0..321 {
+            s.retain_segment(cursor, 16, &[span(0, 5, i), span(9, 7, 2 * i)]);
+            cursor = cursor.wrapping_add(if i % 8 == 0 { 37 } else { 16 });
+        }
+        assert_eq!((s.history.len(), s.history_spans.len()), (128, 256));
+        let first = s.history.front().unwrap().seq;
+        // Exhaust every right edge from the oldest record, including gaps,
+        // history_bytes, and the last byte before full coverage.
+        for len in 1..=cursor.wrapping_sub(first) as usize + 1 {
+            check_replay(&s, first, len);
+        }
+        for rec in &s.history {
+            for offset in [0, 1, 4, 5, 8, 9, 14, 15, 16] {
+                let seq = rec.seq.wrapping_add(offset);
+                for len in [1, 7, 16, 21, 42, 7000] {
+                    check_replay(&s, seq, len);
+                }
+            }
+        }
+        s.retain_segment(cursor.wrapping_add(i32::MAX as u32), 1, &[]);
+        assert!(!s.ordered);
+        s.next_seq = Some(cursor);
+        let mut out = SmallVec::new();
+        assert_eq!(
+            s.feed_segment(
+                s.history.front().unwrap().seq.wrapping_sub(1),
+                b"x",
+                &mut out
+            ),
+            None
+        );
     }
 }
 

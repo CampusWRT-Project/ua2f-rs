@@ -63,29 +63,75 @@ pub fn looks_like_http_start(data: &[u8]) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    for &m in HTTP_METHODS {
-        let cmp_len = trimmed.len().min(m.len());
-        let mut matched = true;
-        let mut idx = 0usize;
-        while idx < cmp_len {
-            let b = trimmed[idx];
-            let exp = m[idx];
-            if idx + 1 == m.len() {
-                if b != b' ' && b != b'\t' {
-                    matched = false;
-                    break;
-                }
-            } else if b != exp {
-                matched = false;
-                break;
-            }
-            idx += 1;
-        }
-        if matched {
-            return true;
+    let mut state = 0;
+    for &byte in trimmed {
+        state = METHODS.step(state, byte);
+        match state {
+            REJECT => return false,
+            REQUEST | CONNECT => return true,
+            _ => {}
         }
     }
-    false
+    true
+}
+
+const REJECT: u8 = 255;
+const REQUEST: u8 = 254;
+const CONNECT: u8 = 253;
+struct Methods {
+    class: [u8; 256],
+    next: [[u8; 22]; 70],
+}
+const _: () = assert!(size_of::<Methods>() <= 2048);
+static METHODS: Methods = Methods::build();
+impl Methods {
+    // The root and all non-terminal prefixes share one immutable trie.
+    // Class zero rejects, class one is SP/HTAB, the rest are used letters.
+    const fn build() -> Self {
+        let mut table = Self {
+            class: [0; 256],
+            next: [[REJECT; 22]; 70],
+        };
+        table.class[b' ' as usize] = 1;
+        table.class[b'\t' as usize] = 1;
+        let mut classes = 2;
+        let mut states = 1;
+        let mut m = 0;
+        while m < HTTP_METHODS.len() {
+            let method = HTTP_METHODS[m];
+            let mut state = 0;
+            let mut i = 0;
+            while i < method.len() {
+                let ch = method[i] as usize;
+                if table.class[ch] == 0 {
+                    table.class[ch] = classes;
+                    classes += 1;
+                }
+                let edge = &mut table.next[state][table.class[ch] as usize];
+                if i + 1 == method.len() {
+                    *edge = if matches!(method, b"CONNECT ") {
+                        CONNECT
+                    } else {
+                        REQUEST
+                    };
+                } else {
+                    if *edge == REJECT {
+                        *edge = states;
+                        states += 1;
+                    }
+                    state = *edge as usize;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        assert!(states == 70);
+        table
+    }
+    #[inline]
+    fn step(&self, state: u8, byte: u8) -> u8 {
+        self.next[state as usize][self.class[byte as usize] as usize]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,9 +205,7 @@ enum HeaderKind {
 #[derive(Debug, Clone)]
 pub struct HttpStreamDfa {
     state: State,
-    /// Method prefix buffer (max HTTP method with space is 9 bytes: `PROPFIND `).
-    method_buf: [u8; 10],
-    method_len: u8,
+    method_state: u8,
     /// Sliding tail of request line (last 8 bytes) to detect `HTTP/1.0`.
     req_tail: [u8; 8],
     req_tail_len: u8,
@@ -212,8 +256,7 @@ impl HttpStreamDfa {
     pub fn new() -> Self {
         Self {
             state: State::MethodPrefix,
-            method_buf: [0; 10],
-            method_len: 0,
+            method_state: 0,
             req_tail: [0; 8],
             req_tail_len: 0,
             hdr_name: [0; 20],
@@ -245,7 +288,7 @@ impl HttpStreamDfa {
 
     fn reset_for_next_request(&mut self) {
         self.state = State::MethodPrefix;
-        self.method_len = 0;
+        self.method_state = 0;
         self.req_tail_len = 0;
         self.hdr_name_len = 0;
         self.hdr_name_overflow = false;
@@ -299,7 +342,7 @@ impl HttpStreamDfa {
             && seg_len > 0
             && diff
                 .checked_add(seg_len)
-                .is_some_and(|end| end <= self.body_remaining)
+                .is_some_and(|end| end <= self.body_remaining && end <= i32::MAX as u64)
     }
 
     /// Consumes already-passed out-of-order body bytes once the preceding gap closes.

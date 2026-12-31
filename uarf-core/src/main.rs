@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use uarf_common::{sanitize_preserve_mark_mask, ConnMark, UARF_RESERVED_MARK_MASK};
 
 use crate::cache::SessionTable;
-use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
+use crate::netlink::{retry_queue_busy, Monitor, NfqSocket, MAX_PACKET_COPY};
 use crate::readiness::{Phase, Readiness};
 use crate::stats_export::Publisher;
 use stats_export::State;
@@ -231,62 +231,17 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
             }
         }
     }
-    let listener = ConntrackDestroyListener::open();
-    if let Ok(ct) = &listener {
-        proof.listener(ct.grant()?);
-    } else if listener
-        .as_ref()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
-    {
-        return Err(std::io::Error::other("unqualified CT socket grant"));
-    } else {
-        stats.ct_unavailable.fetch_add(1, Ordering::Relaxed);
-    }
-    // Conntrack DESTROY event listener + periodic 30s idle session sweeper.
+    let monitor = Arc::new(Monitor::default());
+    let listener = monitor.start(&stats)?;
+    let ct_monitor = Arc::clone(&monitor);
     let ct_sessions = Arc::clone(&sessions);
     let ct_stats = Arc::clone(&stats);
     let ct_handle = thread::Builder::new()
         .name("ct-destroy".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let mut last_sweep = Instant::now();
-            let mut error_log = RateLimit::default();
-            let mut recovery_pending = false;
-            match listener {
-                Ok(mut listener) => {
-                    while !SHUTDOWN.load(Ordering::Relaxed) {
-                        if let Err(err) = listener.poll_destroyed(|ct| {
-                            if ct.destroy_identity().is_some_and(|id|ct_sessions.destroy(id)) {
-                                ct_stats.ct_destroyed.fetch_add(1, Ordering::Relaxed);
-                            }else{ct_stats.ct_unmatched.fetch_add(1,Ordering::Relaxed);}
-                        }) {
-                            if SHUTDOWN.load(Ordering::Relaxed) {break;}
-                            let loss = ct_stats.record_destroy_error(&err);
-                            recovery_pending |= loss;
-                            if error_log.allow() { eprintln!("[uarf-core] conntrack event error: {err}"); }
-                            thread::sleep(Duration::from_millis(if loss { 10 } else { 1000 }));
-                        }
-                        // Coalesce bursts. A lost destroy is not proof any specific flow died.
-                        if last_sweep.elapsed() >= Duration::from_secs(if recovery_pending { 5 } else { 30 }) {
-                            recovery_pending = false;
-                            ct_sessions.sweep_expired(Instant::now());
-                            last_sweep = Instant::now();
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[uarf-core] warning: conntrack destroy listener unavailable ({e}); using TTL sweep only");
-                    while !SHUTDOWN.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(1));
-                        if last_sweep.elapsed() >= Duration::from_secs(30) {
-                            ct_sessions.sweep_expired(Instant::now());
-                            last_sweep = Instant::now();
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|e| std::io::Error::new(e.kind(), format!("starting ct-destroy: {e}")))?;
+            ct_monitor.listen(listener, &ct_sessions, &ct_stats, readiness::monotonic_ms)
+        })?;
 
     // NFQUEUE worker threads.
     let mut workers = Vec::with_capacity(cfg.plan.queues as usize);
@@ -366,7 +321,8 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
         links = fp.verified();
         proof.tc(fp);
     }
-    let healthy = proof.queues(cfg)?;
+    proof.listener(monitor.snapshot());
+    let healthy = proof.queues(cfg, &per_queue)?;
     let mut controller = budget::Controller::default();
     controller.sample(
         sessions.signal(),
@@ -420,12 +376,24 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
     let mut last_proof = last_flush;
     while !SHUTDOWN.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
-        if last_sample.elapsed() >= Duration::from_secs(1) {
+        if SHUTDOWN.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut update = proof.listener(monitor.snapshot());
+        let sample = last_sample.elapsed() >= Duration::from_secs(1);
+        if sample {
             last_sample = Instant::now();
             if workers.iter().any(thread::JoinHandle::is_finished) || ct_handle.is_finished() {
+                // A signal may arrive while sampling. A worker that observed
+                // it first is exiting normally and must still be joined.
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
                 return Err(std::io::Error::other("listener exited"));
             }
-            let healthy = proof.queues(cfg)?;
+            let previous = (proof.stalled(), proof.warning());
+            let healthy = proof.queues(cfg, &per_queue)?;
+            update |= previous != (proof.stalled(), proof.warning());
             controller.sample(
                 sessions.signal(),
                 budget::available_kib(),
@@ -436,24 +404,25 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
             if !sessions.signal().open() {
                 sessions.sweep_expired(Instant::now());
             }
-            if last_proof.elapsed() >= Duration::from_secs(4) {
-                #[cfg(feature = "ebpf")]
-                if ebpf_guard.as_ref().is_some_and(|fp| !fp.verified()) {
-                    return Err(std::io::Error::other("TC link replaced"));
-                }
-                proof.pressure(sessions.signal());
-                proof.publish(
-                    cfg,
-                    if links {
-                        Phase::Applied
-                    } else {
-                        Phase::Degraded
-                    },
-                )?;
-                last_proof = Instant::now();
+        }
+        if update || (sample && last_proof.elapsed() >= Duration::from_secs(4)) {
+            #[cfg(feature = "ebpf")]
+            if ebpf_guard.as_ref().is_some_and(|fp| !fp.verified()) {
+                return Err(std::io::Error::other("TC link replaced"));
             }
+            proof.pressure(sessions.signal());
+            proof.publish(
+                cfg,
+                if links {
+                    Phase::Applied
+                } else {
+                    Phase::Degraded
+                },
+            )?;
+            last_proof = Instant::now();
         }
         if FLUSH_STATS.swap(false, Ordering::Relaxed)
+            || update
             || last_flush.elapsed() >= Duration::from_secs(cfg.stats_interval)
         {
             export(proof, State::Running);
@@ -467,7 +436,8 @@ fn run(cfg: &config::Config, proof: &mut Readiness) -> std::io::Result<()> {
     }
     ct_handle
         .join()
-        .map_err(|_| std::io::Error::other("conntrack listener panicked"))?;
+        .map_err(|_| std::io::Error::other("conntrack listener panicked"))??;
+    proof.listener(monitor.snapshot());
     export(proof, State::Stopping);
     Ok(())
 }

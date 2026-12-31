@@ -5,19 +5,19 @@ fn compaction_requires_persistence_and_is_staggered_and_throttled() {
     let sessions = SessionTable::new();
     let inflate = || {
         for shard in &sessions.shards {
-            lock_shard(shard).reserve(1024);
+            lock_shard(shard).entries.reserve(1024);
         }
     };
     let large = || {
         sessions
             .shards
             .iter()
-            .filter(|s| lock_shard(s).capacity() >= 1024)
+            .filter(|s| lock_shard(s).entries.capacity() >= 1024)
             .count()
     };
     let id = tracked(0);
     sessions.with_session(id, 0, Start::Payload, || true, |_| Some(()));
-    let now = lock_shard(&sessions.shards[sessions.shard_idx(id.key)])[&id.key].last_seen;
+    let now = lock_shard(&sessions.shards[sessions.shard_idx(id.key)]).entries[&id.key].last_seen;
     inflate();
     sessions.sweep_expired(now);
     assert_eq!(large(), SESSION_SHARDS);
@@ -45,7 +45,7 @@ fn poisoned_shard_is_repaired_before_reuse() {
     });
     assert!(result.is_err());
     assert!(shard.is_poisoned());
-    assert!(lock_shard(&shard).is_empty());
+    assert!(lock_shard(&shard).entries.is_empty());
     assert!(!shard.is_poisoned());
 }
 
@@ -168,14 +168,20 @@ fn eligible_and_denied_full_misses_only_reclaim_expired() {
         run(other, true),
         AdmissionOutcome::Refused(RefusalReason::Capacity)
     );
-    let seen = lock_shard(&s.shards[shard])[&id.key].last_seen;
+    let seen = lock_shard(&s.shards[shard]).entries[&id.key].last_seen;
     assert_eq!(
         s.with_session(id, 0, Start::Payload, || unreachable!(), |_| None::<()>)
             .1,
         None
     );
-    assert_eq!(lock_shard(&s.shards[shard])[&id.key].last_seen, seen);
+    assert_eq!(
+        lock_shard(&s.shards[shard]).entries[&id.key].last_seen,
+        seen
+    );
+    // Simulate a backdated insertion, including its conservative minimum.
+    lock_shard(&s.shards[shard]).oldest = Some(seen - SESSION_IDLE_TTL);
     lock_shard(&s.shards[shard])
+        .entries
         .get_mut(&id.key)
         .unwrap()
         .last_seen = seen - SESSION_IDLE_TTL;
@@ -352,4 +358,99 @@ fn dual_128_full_replay_is_bounded_at_every_shard() {
     }
     assert_eq!(rings, 6291456);
     println!("dual full 32 shards x 64 sessions x 128 records x 2 spans, ring capacity={rings} bytes, refused=2");
+}
+
+#[test]
+fn full_shard_skips_cold_scans_and_promotion_preserves_oldest() {
+    let s = SessionTable::planned(&ResourcePlan {
+        session_limit: 1,
+        shard_cap: 1,
+        ..Default::default()
+    });
+    let (tracked, old) = (1..)
+        .map(tracked)
+        .map(|id| {
+            (
+                id,
+                Identity {
+                    key: SessionKey::Fallback {
+                        scope: Some(2),
+                        tuple: id.tuple,
+                    },
+                    ..id
+                },
+            )
+        })
+        .find(|(a, b)| s.shard_idx(a.key) != s.shard_idx(b.key))
+        .unwrap();
+    let (decision, result) = s.with_session(
+        old,
+        0,
+        Start::Syn,
+        || true,
+        |e| Some(e.observe_syn(u32::MAX)),
+    );
+    assert_eq!(decision, AdmissionOutcome::Admitted);
+    let serial = result.unwrap().0;
+    let a = s.shard_idx(old.key);
+    let b = s.shard_idx(tracked.key);
+    let seen = lock_shard(&s.shards[a]).entries[&old.key].last_seen;
+    assert_eq!(
+        s.with_session(tracked, 1, Start::Payload, || unreachable!(), |_| Some(()))
+            .0,
+        AdmissionOutcome::Refused(RefusalReason::Ambiguous)
+    );
+    assert_eq!(
+        s.with_session(
+            tracked,
+            0,
+            Start::Payload,
+            || unreachable!(),
+            |e| {
+                assert!(e.http.is_none() && e.seed == Some(0));
+                None::<()>
+            }
+        )
+        .0,
+        AdmissionOutcome::Existing
+    );
+    assert_eq!(s.update(tracked, serial, |e| e.continues_at(0)), Some(true));
+    let shard = &s.shards[b];
+    assert_eq!(lock_shard(shard).oldest, Some(seen));
+    let other = (200..)
+        .map(self::tracked)
+        .find(|id| s.shard_idx(id.key) == b)
+        .unwrap();
+    for _ in 0..1024 {
+        assert_eq!(
+            s.with_session(other, 0, Start::Payload, || true, |_| Some(()))
+                .0,
+            AdmissionOutcome::Refused(RefusalReason::Capacity)
+        );
+    }
+    let due = seen + SESSION_IDLE_TTL;
+    assert_eq!(s.sweep_expired(due - Duration::from_nanos(1)), 0);
+    assert_eq!(lock_shard(shard).scans, 0);
+    assert_eq!(s.sweep_expired(due), 1);
+    assert_eq!(lock_shard(shard).scans, 1);
+    assert_eq!(s.sweep_expired(due + Duration::from_nanos(1)), 0);
+    assert_eq!(s.len(), 0);
+}
+#[test]
+fn empty_syn_is_only_a_seed_until_first_payload() {
+    let mut s = Session::default();
+    for seq in [1, 1, u32::MAX] {
+        assert!(s.observe_syn(seq));
+        assert!(s.http.is_none() && s.seed == Some(seq.wrapping_add(1)));
+    }
+    let mut spans = smallvec::SmallVec::new();
+    assert_eq!(s.http_stream().feed_segment(1, b"GET ", &mut spans), None);
+    assert!(s
+        .http_stream()
+        .feed_segment(0, b"GET ", &mut spans)
+        .is_some());
+    assert!(s.observe_syn(u32::MAX));
+    assert!(!s.observe_syn(5));
+    assert!(s.continues_at(4));
+    assert!(size_of::<Option<u32>>() <= 8);
 }

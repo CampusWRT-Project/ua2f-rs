@@ -66,15 +66,35 @@ impl ReorderState {
 
 #[derive(Default)]
 pub struct Session {
-    // Empty slots and reorder-only entries do not need an inline parser.
-    // Moving a pointer also shortens the lock hold during shard compaction.
+    // Exactly one of the seed and live parser can be populated. A seed
+    // reserves the same permit and replay budget as a live stream.
+    seed: Option<u32>,
     http: Option<Box<TcpStream>>,
     pub reorder: ReorderState,
 }
-
 impl Session {
+    pub fn observe_syn(&mut self, seq: u32) -> bool {
+        if let Some(stream) = &mut self.http {
+            return stream.observe_syn(seq);
+        }
+        self.seed = Some(seq.wrapping_add(1));
+        true
+    }
+    fn continues_at(&self, seq: u32) -> bool {
+        self.seed == Some(seq)
+            || self
+                .http
+                .as_ref()
+                .is_some_and(|s| s.sequence_offset(seq) == Some(0))
+    }
     pub fn http_stream(&mut self) -> &mut TcpStream {
-        self.http.get_or_insert_with(|| Box::new(TcpStream::new()))
+        self.http.get_or_insert_with(|| {
+            let mut stream = Box::new(TcpStream::new());
+            if let Some(next) = self.seed.take() {
+                stream.observe_syn(next.wrapping_sub(1));
+            }
+            stream
+        })
     }
 }
 
@@ -114,6 +134,15 @@ impl Drop for SessionEntry {
     }
 }
 impl SessionEntry {
+    fn complete<R>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut Session) -> Option<R>,
+    ) -> Option<(u64, R)> {
+        let result = f(&mut self.session)?;
+        self.last_seen = now;
+        Some((self.incarnation, result))
+    }
     fn matches(&self, id: Identity) -> bool {
         self.tuple == id.tuple && self.birth == id.birth
     }
@@ -132,17 +161,42 @@ pub struct SessionTable {
     quarantine: StatCounter,
     promotions: StatCounter,
 }
-type Entries = HashMap<SessionKey, SessionEntry>;
+#[derive(Default)]
+struct Entries {
+    entries: HashMap<SessionKey, SessionEntry>,
+    // Hits can only increase last_seen. Stale minima cause an early scan,
+    // never late expiry. Keep unknown sticky while any entries remain.
+    oldest: Option<Instant>,
+    #[cfg(test)]
+    scans: usize,
+}
+impl Entries {
+    fn include(&mut self, seen: Instant) {
+        self.oldest = if self.entries.is_empty() {
+            Some(seen)
+        } else {
+            self.oldest.map(|v| v.min(seen))
+        };
+    }
+    fn remove(&mut self, key: &SessionKey) -> Option<SessionEntry> {
+        let entry = self.entries.remove(key);
+        if self.entries.is_empty() {
+            self.oldest = None;
+        }
+        entry
+    }
+}
 type Shard = Mutex<Entries>;
 
 fn lock_shard(shard: &Shard) -> MutexGuard<'_, Entries> {
     shard.lock().unwrap_or_else(|poisoned| {
         // A worker may have unwound halfway through advancing a stream.
         // Discard inconsistent parser state before allowing the next access.
-        let mut map = poisoned.into_inner();
-        map.clear();
+        let mut bucket = poisoned.into_inner();
+        bucket.entries.clear();
+        bucket.oldest = None;
         shard.clear_poison();
-        map
+        bucket
     })
 }
 
@@ -171,10 +225,30 @@ impl SessionTable {
     fn shard_idx(&self, key: SessionKey) -> usize {
         self.placement.hash_one(key) as usize & (SESSION_SHARDS - 1)
     }
-    fn expire(&self, map: &mut Entries, now: Instant) -> usize {
-        let before = map.len();
-        map.retain(|_, e| now.saturating_duration_since(e.last_seen) < SESSION_IDLE_TTL);
-        let removed = before - map.len();
+    fn expire(&self, bucket: &mut Entries, now: Instant) -> usize {
+        if bucket.entries.is_empty()
+            || bucket
+                .oldest
+                .and_then(|v| v.checked_add(SESSION_IDLE_TTL))
+                .is_some_and(|due| now < due)
+        {
+            return 0;
+        }
+        #[cfg(test)]
+        {
+            bucket.scans += 1;
+        }
+        let before = bucket.entries.len();
+        let mut oldest: Option<Instant> = None;
+        bucket.entries.retain(|_, e| {
+            if now.saturating_duration_since(e.last_seen) >= SESSION_IDLE_TTL {
+                return false;
+            }
+            oldest = Some(oldest.map_or(e.last_seen, |v| v.min(e.last_seen)));
+            true
+        });
+        bucket.oldest = oldest;
+        let removed = before - bucket.entries.len();
         if removed > 0 {
             self.idle.fetch_add(removed as u64, Relaxed);
         }
@@ -202,28 +276,26 @@ impl SessionTable {
         } else {
             (&mut *low, high.as_deref_mut())
         };
-        if dst.as_deref().unwrap_or(src).contains_key(&id.key) {
+        if dst.as_deref().unwrap_or(src).entries.contains_key(&id.key) {
             return Ok(());
         }
-        let Some(entry) = src.get(&old) else {
+        let Some(entry) = src.entries.get(&old) else {
             return Ok(());
         };
-        if entry.birth.is_some() && entry.birth != id.birth
-            || entry
-                .session
-                .http
-                .as_ref()
-                .and_then(|s| s.sequence_offset(seq))
-                != Some(0)
-        {
+        if entry.birth.is_some() && entry.birth != id.birth || !entry.session.continues_at(seq) {
             return Err(RefusalReason::Ambiguous);
         }
-        if dst.as_ref().is_some_and(|m| m.len() >= self.shard_cap) {
+        if dst
+            .as_ref()
+            .is_some_and(|m| m.entries.len() >= self.shard_cap)
+        {
             return Err(RefusalReason::Capacity);
         }
         let mut entry = src.remove(&old).ok_or(RefusalReason::Ambiguous)?;
         entry.birth = id.birth;
-        dst.unwrap_or(src).insert(id.key, entry);
+        let target = dst.unwrap_or(src);
+        target.include(entry.last_seen);
+        target.entries.insert(id.key, entry);
         self.promotions.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -239,67 +311,70 @@ impl SessionTable {
         use AdmissionOutcome::*;
         use RefusalReason::*;
         let shard = &self.shards[self.shard_idx(id.key)];
-        let mut map = lock_shard(shard);
-        if !map.contains_key(&id.key) && matches!(id.key, SessionKey::Tracked { .. }) {
-            drop(map);
+        let mut bucket = lock_shard(shard);
+        let mut found = bucket.entries.get_mut(&id.key);
+        if found.is_none() && matches!(id.key, SessionKey::Tracked { .. }) {
+            drop(bucket);
             if let Err(reason) = self.promote(id, seq) {
                 return (Refused(reason), None);
             }
-            map = lock_shard(shard);
+            bucket = lock_shard(shard);
+            found = bucket.entries.get_mut(&id.key);
         }
         let now = Instant::now();
-        if let Some(entry) = map.get(&id.key) {
-            if !entry.matches(id) {
-                self.quarantine.fetch_add(1, Relaxed);
-                // A different tuple or timestamp alone is insufficient to evict
-                // a live owner. Require a demonstrably newer birth and fresh SYN.
-                if start != Start::Syn || !matches!((entry.birth,id.birth),(Some(a),Some(b)) if b>a)
-                {
-                    return (Refused(Ambiguous), None);
-                }
-                if !self.pressure.open() {
-                    return (Refused(Pressure), None);
-                }
-                map.remove(&id.key);
+        if let Some(entry) = found {
+            if entry.matches(id) {
+                return (Existing, entry.complete(now, f));
             }
-        }
-        let (outcome, entry) = if let Some(e) = map.get_mut(&id.key) {
-            (Existing, e)
-        } else {
-            if !admit() {
-                return (Refused(Ineligible), None);
-            }
-            if map.len() >= self.shard_cap || self.full() {
-                self.expire(&mut map, now);
-            }
-            if map.len() >= self.shard_cap {
-                return (Refused(Capacity), None);
-            }
-            if self.full() {
-                self.pressure.exhausted();
-                return (Refused(Capacity), None);
+            self.quarantine.fetch_add(1, Relaxed);
+            // A different tuple or timestamp alone is insufficient to evict
+            // a live owner. Require a demonstrably newer birth and fresh SYN.
+            if start != Start::Syn || !matches!((entry.birth,id.birth),(Some(a),Some(b)) if b>a) {
+                return (Refused(Ambiguous), None);
             }
             if !self.pressure.open() {
                 return (Refused(Pressure), None);
             }
-            let mut used = self.used.load(Relaxed);
-            loop {
-                if used >= self.limit {
-                    self.pressure.exhausted();
-                    return (Refused(Capacity), None);
-                }
-                match self
-                    .used
-                    .compare_exchange_weak(used, used + 1, Relaxed, Relaxed)
-                {
-                    Ok(_) => break,
-                    Err(actual) => used = actual,
-                }
-            }
-            if used + 1 == self.limit {
+            bucket.remove(&id.key);
+        }
+        if !admit() {
+            return (Refused(Ineligible), None);
+        }
+        if bucket.entries.len() >= self.shard_cap || self.full() {
+            self.expire(&mut bucket, now);
+        }
+        if bucket.entries.len() >= self.shard_cap {
+            return (Refused(Capacity), None);
+        }
+        if self.full() {
+            self.pressure.exhausted();
+            return (Refused(Capacity), None);
+        }
+        if !self.pressure.open() {
+            return (Refused(Pressure), None);
+        }
+        let mut used = self.used.load(Relaxed);
+        loop {
+            if used >= self.limit {
                 self.pressure.exhausted();
+                return (Refused(Capacity), None);
             }
-            let e = map.entry(id.key).or_insert_with(|| SessionEntry {
+            match self
+                .used
+                .compare_exchange_weak(used, used + 1, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
+        if used + 1 == self.limit {
+            self.pressure.exhausted();
+        }
+        bucket.include(now);
+        let e = bucket
+            .entries
+            .entry(id.key)
+            .or_insert_with(|| SessionEntry {
                 session: Session::default(),
                 last_seen: now,
                 tuple: id.tuple,
@@ -307,13 +382,7 @@ impl SessionTable {
                 incarnation: self.serial.fetch_add(1, Relaxed),
                 used: Arc::clone(&self.used),
             });
-            (Admitted, e)
-        };
-        let result = f(&mut entry.session).map(|v| {
-            entry.last_seen = now;
-            (entry.incarnation, v)
-        });
-        (outcome, result)
+        (Admitted, e.complete(now, f))
     }
 
     pub fn update<R>(
@@ -322,17 +391,18 @@ impl SessionTable {
         incarnation: u64,
         f: impl FnOnce(&mut Session) -> R,
     ) -> Option<R> {
-        let mut map = lock_shard(&self.shards[self.shard_idx(id.key)]);
-        let e = map.get_mut(&id.key)?;
+        let mut bucket = lock_shard(&self.shards[self.shard_idx(id.key)]);
+        let e = bucket.entries.get_mut(&id.key)?;
         (e.incarnation == incarnation && e.matches(id)).then(|| f(&mut e.session))
     }
     pub fn remove(&self, id: Identity, incarnation: Option<u64>) -> bool {
-        let mut map = lock_shard(&self.shards[self.shard_idx(id.key)]);
-        if map
+        let mut bucket = lock_shard(&self.shards[self.shard_idx(id.key)]);
+        if bucket
+            .entries
             .get(&id.key)
             .is_some_and(|e| e.matches(id) && incarnation.is_none_or(|n| e.incarnation == n))
         {
-            return map.remove(&id.key).is_some();
+            return bucket.remove(&id.key).is_some();
         }
         false
     }
@@ -375,17 +445,17 @@ impl SessionTable {
         let first = compact.next;
         compact.next = (first + 2) % SESSION_SHARDS;
         for (index, shard) in self.shards.iter().enumerate() {
-            let mut map = lock_shard(shard);
-            removed += self.expire(&mut map, now);
-            let target = map.len().max(32);
-            let oversized = map.capacity() >= 2 * target;
+            let mut bucket = lock_shard(shard);
+            removed += self.expire(&mut bucket, now);
+            let target = bucket.entries.len().max(32);
+            let oversized = bucket.entries.capacity() >= 2 * target;
             if oversized
                 && compact.oversized[index]
                 && (first..first + 2).contains(&index)
                 && compact.last[index]
                     .is_none_or(|last| now.saturating_duration_since(last) >= COMPACTION_COOLDOWN)
             {
-                map.shrink_to(target);
+                bucket.entries.shrink_to(target);
                 compact.last[index] = Some(now);
             }
             compact.oversized[index] = oversized;

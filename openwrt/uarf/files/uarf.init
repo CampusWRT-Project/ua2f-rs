@@ -488,6 +488,7 @@ write_runtime_nft() {
 	local desync_inject="${9:-0}"
 	local desync_inject_skip_443="${10:-0}"
 	local per_packet_l3="${11:-0}"
+	local ack_index="${12:-}"
 
 	{
 		# Add is idempotent. Replace the dispatch table in the same transaction,
@@ -524,11 +525,11 @@ write_runtime_nft() {
 		echo "    meta mark & 0x000fffff == 0x200cf meta mark set meta mark & 0xfff00000 counter return"
 		echo "    meta mark & 0x000fffff == 0x200ce meta mark set meta mark & 0xfff00000 counter return"
 		echo ""
-		echo "    # Sync ct mark for packets rewritten in-kernel by uarf-ebpf TC fast-path (preserve upper bits)"
-		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002c ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return"
-		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002d ct mark set ct mark & 0xfff00000 | 44 meta mark set meta mark & 0xfff00000 counter return"
-		echo "    meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return"
-		echo "    meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000"
+		# ABI v3 nominates only empty ACKs. Retired codes stay reserved.
+		if is_uint "$ack_index" && [ "$ack_index" -gt 0 ]; then
+			echo "    meta iif $ack_index meta nfproto ipv4 meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 @th,96,8 0x50 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return"
+		fi
+		echo "    meta mark & 0x000fffff { 0x2002c, 0x2002d, 0x2002e } meta mark set meta mark & 0xfff00000"
 		echo ""
 		if [ "$desync_inject" = "1" ]; then
 			# Reply inspection is optional injection, not UA protection. Respect
@@ -594,7 +595,10 @@ setup_firewall() (
 		return 1
 	fi
 
-	local validated_flow_devs=""
+	local validated_flow_devs="" ack_index=""
+	if [ "${12:-}" = live ]; then
+		ack_index="$(verified_ack_ingress "$lan_iface" "$q_start" "$q_end")" || ack_index=""
+	fi
 	if [ -n "$flow_devices" ]; then
 		if ! validated_flow_devs="$(normalize_iface_csv "$flow_devices" 1)"; then
 			log_msg err "invalid interface token in flow_devices; refusing to configure firewall"
@@ -617,7 +621,7 @@ setup_firewall() (
 	# chain. Hardware and software offload are optional and may fall back.
 	local private_present=0 nft_err=""
 	check_private_table || return 1
-	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
+	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" "$ack_index" || return 1
 	if ! nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1)"; then
 		log_msg err "failed to load uarf nftables ruleset during preflight: $nft_err"
 		return 1
@@ -661,7 +665,7 @@ setup_firewall() (
 		[ -z "$dev_csv" ] && use_own_ft=0
 	fi
 
-	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
+	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" "$ack_index" || return 1
 
 	if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 		mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
@@ -670,7 +674,7 @@ setup_firewall() (
 
 	if [ "$use_own_ft" -eq 1 ] && [ "$want_hw_flag" -eq 1 ]; then
 		log_msg warn "hardware flowtable offload failed (${nft_err}); retrying with software flowtable"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" "$ack_index" || return 1
 		if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
@@ -679,7 +683,7 @@ setup_firewall() (
 
 	if [ "$use_own_ft" -eq 1 ]; then
 		log_msg warn "software flowtable setup failed (${nft_err}); falling back to NFQUEUE-only ruleset"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" "$ack_index" || return 1
 		if nft_err="$(nft -c -f "$RUNTIME_NFT" 2>&1 && nft -f "$RUNTIME_NFT" 2>&1)"; then
 			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
@@ -849,7 +853,12 @@ apply_uci_firewall() {
 		fi
 	fi
 
-	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
+	local hint=""
+	if [ "$ebpf_enabled" = 1 ] && [ "$ebpf_dir" = ingress ] &&
+		[ "$ttl$tcp_ts_clear$desync_reorder$desync_inject" = 0000 ]; then
+		hint=live
+	fi
+	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" "$hint"
 }
 
 reconcile_token_valid() {
@@ -1007,10 +1016,47 @@ receipt_field() {
 	jsonfilter -s "$receipt" -e "@.$1"
 }
 
+# Match the pinned loader's verified program to the current hook and owner.
+verified_ack_ingress() (
+	local dir="${UARF_RUN_DIR:-/var/run/uarf}" root="${UARF_PROC_DIR:-/proc}"
+	local receipt pid program index info
+	UARF_STATUS="$dir/status.json"
+	[ -s "$EBPF_OBJ" ] && [ -s "$UARF_STATUS" ] && [ "$(wc -c < "$UARF_STATUS")" -le 4096 ] || return 1
+	read -r UARF_GENERATION < "$dir/generation" && is_uint "$UARF_GENERATION" || return 1
+	UARF_FIRST="$2"
+	UARF_COUNT=$(($3 - $2 + 1))
+	UARF_RESERVE=16384
+	[ "$UARF_COUNT" -le 2 ] || UARF_RESERVE=65536
+	receipt="$(cat "$UARF_STATUS")" || return 1
+	[ "$(receipt_field tc_abi_version)" = 3 ] && [ "$(receipt_field tc_direction)" = ingress ] || return 1
+	index="$(iface_ifindex "$1")" && [ "$(receipt_field tc_ifindex)" = "$index" ] || return 1
+	program="$(receipt_field tc_program_id)" && is_uint "$program" && [ "$program" -gt 0 ] || return 1
+	pid="$(receipt_field pid)" && is_uint "$pid" && standalone_core "$root/$pid" || return 1
+	UARF_OPERATION="$(tr '\000' '\n' < "$root/$pid/cmdline" | awk '$0=="--operation-id"{getline;print;exit}')" || return 1
+	[ "${#UARF_OPERATION}" = 32 ] && verify_receipt "$receipt" || return 1
+	for info in "$root/$pid"/fdinfo/*; do
+		[ -r "$info" ] || continue
+		if awk -v idx="$index" -v p="$program" '
+			$1=="link_type:" && $2=="tcx"{link=1}
+			$1=="ifindex:" && $2==idx{dev=1}
+			$1=="attach_type:" && $2==46{ingress=1}
+			$1=="prog_id:" && $2==p{prog=1}
+			END{exit !(link && dev && ingress && prog)}' "$info" 2>/dev/null; then
+			printf '%s\n' "$index"
+			return 0
+		fi
+	done
+	tc filter show dev "$1" ingress 2>/dev/null | awk -v p="$program" '
+		/bpf/ {for(i=1;i<NF;i++) if($i=="id" && $(i+1)==p) found=1}
+		END{exit !found}' || return 1
+	printf '%s\n' "$index"
+)
+
 verify_receipt() {
 	local receipt pid ticks port i=0 root="${UARF_PROC_DIR:-/proc}" stamp
 	[ -f "$UARF_STATUS" ] && [ "$(wc -c < "$UARF_STATUS")" -le 4096 ] || return 1
-	receipt="$(cat "$UARF_STATUS")" || return 1
+	receipt="${1:-}"
+	[ -n "$receipt" ] || receipt="$(cat "$UARF_STATUS")" || return 1
 	[ "$(receipt_field schema_version)" = 1 ] &&
 		[ "$(receipt_field owner)" = ua2f-rs ] &&
 		[ "$(receipt_field role)" = single ] &&
@@ -1143,7 +1189,13 @@ service_started() {
 	[ "${UARF_START_RC:-1}" = 0 ] || return 1
 	[ -n "${UARF_OPERATION:-}" ] || return 0
 	while [ "$attempt" -lt 10 ]; do
-		verify_receipt && return 0
+		if verify_receipt; then
+			# First install ordinary dispatch, then qualify the live owner.
+			if [ -s "$EBPF_OBJ" ]; then
+				reload_fw || log_msg warn "retaining conservative ACK dispatch"
+			fi
+			return 0
+		fi
 		attempt=$((attempt+1))
 		sleep 1
 	done

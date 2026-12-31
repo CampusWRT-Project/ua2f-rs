@@ -1,14 +1,47 @@
 mod attrs;
 use crate::session_key::Conntrack;
-use attrs::parse_ct_attrs;
-use std::sync::atomic::Ordering::Relaxed;
+use attrs::parse_nfq_packet;
+use std::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 mod conntrack;
 mod startup;
-pub use conntrack::ConntrackDestroyListener;
+pub use conntrack::{Monitor, Subscription};
 
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+// A single NFQUEUE writer publishes its current blocking point. Increment the
+// generation once per datagram/receive outcome, never per header or byte.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum Stage {
+    Receive,
+    Callback,
+    Send,
+    Interrupted,
+    Partial,
+    Error,
+    Idle,
+}
+
+#[derive(Default)]
+pub struct Heartbeat(AtomicU32);
+impl Heartbeat {
+    pub fn word(&self) -> u32 {
+        self.0.load(Acquire)
+    }
+    pub fn enter(&self, phase: Stage) {
+        let generation = self.0.load(Relaxed) & !7;
+        self.0.store(generation | phase as u32, Release);
+    }
+    pub fn complete(&self, phase: Stage) {
+        let generation = (self.0.load(Relaxed) & !7).wrapping_add(8);
+        self.0.store(generation | phase as u32, Release);
+    }
+}
 
 // Netlink & Netfilter protocol constants (Linux UAPI)
 const AF_NETLINK: libc::c_int = libc::AF_NETLINK;
@@ -517,6 +550,7 @@ impl NfqSocket {
     where
         F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
     {
+        // The last receive outcome remains visible while waiting for the next datagram.
         // SAFETY: recv writes at most recv_buf.len() bytes. MSG_TRUNC lengths are rejected below.
         let n = unsafe {
             libc::recv(
@@ -532,18 +566,33 @@ impl NfqSocket {
                 || err.kind() == io::ErrorKind::TimedOut
                 || err.kind() == io::ErrorKind::Interrupted
             {
+                stats
+                    .heartbeat
+                    .complete(if err.kind() == io::ErrorKind::Interrupted {
+                        Stage::Interrupted
+                    } else {
+                        Stage::Idle
+                    });
                 return Ok(false);
             }
+            stats.heartbeat.complete(Stage::Error);
             return Err(QueueError::Receive(err));
         }
         let total_len = n as usize;
         if total_len > self.recv_buf.len() {
+            stats.heartbeat.complete(Stage::Error);
             return Err(QueueError::Receive(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversized NFQUEUE netlink datagram",
             )));
         }
-        let result = self.dispatch(total_len, &mut handler, stats);
+        let mut sent = false;
+        let result = self.dispatch(total_len, &mut handler, stats, &mut sent);
+        stats.heartbeat.complete(match (&result, sent) {
+            (Ok(()), _) => Stage::Receive,
+            (Err(_), true) => Stage::Partial,
+            (Err(_), false) => Stage::Error,
+        });
         result.map(|()| true)
     }
 
@@ -552,6 +601,7 @@ impl NfqSocket {
         total: usize,
         handler: &mut F,
         stats: &crate::RuntimeStats,
+        sent: &mut bool,
     ) -> Result<(), QueueError>
     where
         F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
@@ -596,6 +646,7 @@ impl NfqSocket {
             } else {
                 stats.handler_entries.fetch_add(1, Relaxed);
                 let payload = view.payload_range;
+                stats.heartbeat.enter(Stage::Callback);
                 let (drop_pkt, mark, modified) = handler(&mut self.recv_buf, view);
                 let range = modified.and_then(|len| replacement_range(payload, len));
                 if drop_pkt || modified.is_some() && range.is_none() {
@@ -604,10 +655,12 @@ impl NfqSocket {
                     (NF_ACCEPT, mark, range)
                 }
             };
+            stats.heartbeat.enter(Stage::Send);
             if let Err(e) = self.send_verdict(id, verdict, mark, replacement) {
                 stats.verdict_errors.fetch_add(1, Relaxed);
                 failure = Some(QueueError::Verdict(e));
             } else {
+                *sent = true;
                 stats.verdicts_sent.fetch_add(1, Relaxed);
                 if verdict == NF_DROP {
                     stats.drops_sent.fetch_add(1, Relaxed);
@@ -729,54 +782,6 @@ impl Drop for NfqSocket {
             eprintln!("[uarf-core] cannot unbind queue {}: {err}", self.queue_num);
         }
     }
-}
-
-fn parse_nfq_packet(attrs: &[u8], base_offset: usize) -> Option<NfqPacketView> {
-    let mut packet_id = None;
-    let mut ct = None;
-    let mut skb_mark = None;
-    let mut payload_range = None;
-    let mut original_len = None;
-    let mut reply = None;
-    let mut bad = false;
-    let mut pos = base_offset;
-    let malformed = attrs::visit(attrs, |kind, v| {
-        let start = pos + 4;
-        pos += nla_align(v.len() + 4);
-        let number = || Some(u32::from_be_bytes(v.try_into().ok()?));
-        match kind {
-            NFQA_PACKET_HDR => {
-                if packet_id.is_some() {
-                    bad = true;
-                    return None;
-                }
-                packet_id = Some(u32::from_be_bytes(*v.first_chunk()?));
-            }
-            NFQA_MARK if skb_mark.is_none() => skb_mark = Some(number()?),
-            NFQA_PAYLOAD if payload_range.is_none() => {
-                payload_range = Some((start, start + v.len()))
-            }
-            NFQA_CT if ct.is_none() => ct = Some(parse_ct_attrs(v)?),
-            12 if reply.is_none() => reply = Some(number()? >= 3),
-            NFQA_CAP_LEN if original_len.is_none() => original_len = Some(number()?),
-            NFQA_MARK | NFQA_PAYLOAD | NFQA_CT | 12 | NFQA_CAP_LEN => return None,
-            _ => {}
-        }
-        Some(())
-    })
-    .is_none();
-    if bad {
-        return None;
-    }
-    Some(NfqPacketView {
-        packet_id: packet_id?,
-        ct: ct.unwrap_or_default(),
-        reply: reply.unwrap_or(false),
-        malformed,
-        skb_mark: skb_mark.unwrap_or(0),
-        payload_range,
-        original_len,
-    })
 }
 
 #[cfg(test)]

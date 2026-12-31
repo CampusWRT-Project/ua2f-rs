@@ -35,6 +35,7 @@ impl Worker {
         let queue_num = self.queue_num;
         let stats = Arc::clone(&self.stats);
         let mut process = self.packet_handler();
+        stats.heartbeat.enter(crate::netlink::Stage::Receive);
         if ready.send(queue_num).is_err() {
             return;
         }
@@ -253,7 +254,7 @@ impl Worker {
                         payload_seq,
                         Start::Syn,
                         || true,
-                        |session| session.http_stream().observe_syn(info.seq).then_some(()),
+                        |session| session.observe_syn(info.seq).then_some(()),
                     );
                     if refused(&stats, decision) {
                         return (true, None, None);

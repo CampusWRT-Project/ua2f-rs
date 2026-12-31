@@ -390,6 +390,7 @@ import json, pathlib, sys, time
 print(json.dumps(dict(schema_version=1, owner="ua2f-rs", role="single",
     boot_id=pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
     operation_id=sys.argv[1], applied_generation=int(sys.argv[2]), ready=True,
+    tc_abi_version=3,tc_ifindex=17,tc_program_id=74,tc_direction="ingress",
     phase="applied", queues=4, maxlen=256, session_limit=2048, shard_cap=128,
     reserve_kib=int(sys.argv[3]), rcvbuf_request=262144, rcvbuf_granted=[524288]*4,
     ecn_policy="preserve", clear_ecn_effective=False, pid=2222, start_ticks=321,
@@ -398,6 +399,22 @@ print(json.dumps(dict(schema_version=1, owner="ua2f-rs", role="single",
     queue_ids=[10010,10011,10012,10013], port_ids=[101,102,103,104])))
 PY
 verify_receipt || fail "verified live listener rejected"
+(
+	mkdir -p "$UARF_PROC_DIR/2222/fdinfo" "$UARF_SYSFS_NET/br-lan"
+	echo elf > "$EBPF_OBJ"
+	echo 17 > "$UARF_SYSFS_NET/br-lan/ifindex"
+	echo uarf-core > "$UARF_PROC_DIR/2222/comm"
+	printf 'uarf-core\0--operation-id\0%s\0' "$UARF_OPERATION" > "$UARF_PROC_DIR/2222/cmdline"
+	printf 'link_type: tcx\nifindex: 17\nattach_type: 46\nprog_id: 74\n' > "$UARF_PROC_DIR/2222/fdinfo/7"
+	reload_fw
+	assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "meta iif 17 meta nfproto ipv4 meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 @th,96,8 0x50 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return" "live v3 ingress ACK only"
+	sed -i 's/prog_id: 74/prog_id: 75/' "$UARF_PROC_DIR/2222/fdinfo/7"
+	reload_fw
+	assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "== 0x2002e" "replaced program"
+	echo 18 > "$UARF_SYSFS_NET/br-lan/ifindex"
+	reload_fw
+	assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "== 0x2002e" "changed ingress"
+)
 printf '10010 101\n10011 102\n10012 103\n10013 999\n' > "$UARF_PROC_DIR/net/netfilter/nfnetlink_queue"
 if verify_receipt; then fail "wrong port accepted"; fi
 SAVED_RULESET="$(cat "$SANDBOX/loaded_uarf.nft")"
@@ -762,8 +779,9 @@ UCI_flow_offload="auto"
 start_service
 RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
-assert_contains "$RUNTIME_NFT_CONTENT" "meta l4proto tcp ct direction original meta mark & 0x000fffff == 0x2002e ip hdrlength 5 ip length 40 ip frag-off & 0xbfff == 0 tcp doff 5 tcp flags == ack meta mark set meta mark & 0xfff00000 counter return" "revalidate the pure ACK in the original direction"
-assert_contains "$RUNTIME_NFT_CONTENT" "    meta mark & 0x000fffff == 0x2002e meta mark set meta mark & 0xfff00000" "discard unused empty hints without returning"
+assert_not_contains "$RUNTIME_NFT_CONTENT" "== 0x2002e" "unknown producer cannot authorize ACK"
+assert_not_contains "$RUNTIME_NFT_CONTENT" "ct mark set" "retired HTTP hints never manufacture a classification"
+assert_contains "$RUNTIME_NFT_CONTENT" "meta mark & 0x000fffff { 0x2002c, 0x2002d, 0x2002e } meta mark set meta mark & 0xfff00000" "discard unusable hints then dispatch normally"
 assert_contains "$RUNTIME_NFT_CONTENT" "meta mark & 0x000fffff == 0x200cf meta mark set meta mark & 0xfff00000 counter return" "clears desync inject skb mark"
 assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
 assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"

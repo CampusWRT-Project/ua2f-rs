@@ -4,9 +4,13 @@ use memchr::memchr;
 
 impl HttpStreamDfa {
     /// Feeds one TCP payload chunk into the streaming DFA.
-    /// Appends any `User-Agent` value spans within `data` into `spans` and returns the flow verdict.
+    /// Replaces any `User-Agent` value spans within `data` into `spans` and returns the flow verdict.
     pub fn feed(&mut self, data: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) -> FlowVerdict {
         spans.clear();
+        self.append(data, spans)
+    }
+    /// Append fresh-relative offsets after any retained replay prefix.
+    pub fn append(&mut self, data: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) -> FlowVerdict {
         if matches!(self.state, State::NotHttp) {
             return FlowVerdict::NotHttp;
         }
@@ -36,7 +40,7 @@ impl HttpStreamDfa {
                 State::MethodPrefix => {
                     let b = data[i];
                     // RFC 7230 Section 3.5: ignore up to 2 leading empty lines before Request-Line.
-                    if self.method_len == 0
+                    if self.method_state == 0
                         && (b == b'\r' || b == b'\n')
                         && self.leading_crlf_bytes < 4
                     {
@@ -45,43 +49,13 @@ impl HttpStreamDfa {
                         continue;
                     }
                     i += 1;
-                    if (self.method_len as usize) < self.method_buf.len() {
-                        self.method_buf[self.method_len as usize] = b;
-                        self.method_len += 1;
-                    } else {
-                        if !self.confirmed_http {
-                            self.state = State::NotHttp;
-                            return FlowVerdict::NotHttp;
-                        }
-                        // Unrecognized non-HTTP bytes after a confirmed HTTP request
-                        // (e.g. protocol switch): never feed opaque binary into header parsing.
-                        self.state = State::Tunneled;
-                        return FlowVerdict::HttpKeepAlive;
-                    }
-
-                    let cur = &self.method_buf[..self.method_len as usize];
-                    let mut exact = false;
-                    let mut prefix = false;
-                    for &m in HTTP_METHODS {
-                        if cur == m
-                            || (cur.len() == m.len()
-                                && cur[..cur.len() - 1] == m[..m.len() - 1]
-                                && cur[cur.len() - 1] == b'\t')
-                        {
-                            exact = true;
-                            break;
-                        }
-                        if cur.len() < m.len() && &m[..cur.len()] == cur {
-                            prefix = true;
-                        }
-                    }
-
-                    if exact {
+                    let next = METHODS.step(self.method_state, b);
+                    if matches!(next, REQUEST | CONNECT) {
                         self.confirmed_http = true;
-                        self.is_connect_method = cur == b"CONNECT " || cur == b"CONNECT\t";
+                        self.is_connect_method = next == CONNECT;
                         self.req_tail_len = 0;
                         self.state = State::RequestLine;
-                    } else if !prefix {
+                    } else if next == REJECT {
                         if !self.confirmed_http {
                             self.state = State::NotHttp;
                             return FlowVerdict::NotHttp;
@@ -90,6 +64,8 @@ impl HttpStreamDfa {
                         // enter Tunneled so we never misparse binary bytes as HTTP headers.
                         self.state = State::Tunneled;
                         return FlowVerdict::HttpKeepAlive;
+                    } else {
+                        self.method_state = next;
                     }
                 }
 

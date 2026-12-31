@@ -1,10 +1,11 @@
 use crate::runtime::sample::unix_now_secs;
+#[cfg(test)]
 use crate::runtime::write_stats_atomic;
 use crate::{
     cache::SessionTable,
     config::Config,
     queue_stats::RuntimeStats,
-    readiness::{monotonic_ms, Readiness},
+    readiness::{monotonic_ms, publish_json, Readiness, STATS_LIMIT},
 };
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -26,7 +27,12 @@ fn exact(section: &mut Value) {
     section["counters_u64"] = strings;
 }
 
-fn aggregate(ct: &RuntimeStats, queues: &[Arc<RuntimeStats>], sessions: &SessionTable) -> Value {
+fn aggregate(
+    ct: &RuntimeStats,
+    queues: &[Arc<RuntimeStats>],
+    sessions: &SessionTable,
+    proof: &Readiness,
+) -> Value {
     let mut total = ct.snapshot();
     let mut rows = Vec::new();
     for q in queues {
@@ -73,6 +79,9 @@ fn aggregate(ct: &RuntimeStats, queues: &[Arc<RuntimeStats>], sessions: &Session
         }
     }
     sessions.append_counters(&mut total);
+    let mut window = proof.retirements(&mut total);
+    exact(&mut window);
+    total["ct_window"] = window;
     total["workers"] = Value::Array(rows);
     exact(&mut total);
     total
@@ -123,7 +132,7 @@ impl Publisher<'_> {
         let stopping = matches!(state, State::Stopping);
         let now = monotonic_ms()?;
         let mut out = proof.snapshot();
-        let nfq = aggregate(self.ct, self.queues, self.sessions);
+        let nfq = aggregate(self.ct, self.queues, self.sessions, proof);
         let seq = self.seq.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         let mut totals = json!({});
         // Legacy totals count hook observations. They cannot establish unique packets.
@@ -165,10 +174,12 @@ impl Publisher<'_> {
             "map_error"
         } else if !links {
             "tc_unverified"
+        } else if proof.stalled() {
+            "worker_stalled"
+        } else if out["ct_connected"] == false {
+            "ct_unavailable"
         } else if loss != 0 {
             "loss"
-        } else if nfq["ct_unavailable"] != 0 {
-            "ct_unavailable"
         } else {
             pressure_reason
         };
@@ -180,7 +191,7 @@ impl Publisher<'_> {
             "interval_ms":self.config.stats_interval*1000,"valid_for_ms":6000,
             "ts":unix_now_secs(),"uptime_s":now.saturating_sub(start)/1000,"state":if stopping{"stopping"}else{"running"},
             "degraded":reason!="ok","reason":reason,"queue_ready":ready,
-            "coverage_state":if ready && valid && links{"partial"}else{"unknown"},"counter_source":if nfq["ct_unavailable"]!=0 && tc["attached"]==false{"nfqueue"}else{"mixed"},
+            "coverage_state":if ready && valid && links{"partial"}else{"unknown"},"counter_source":if out["ct_connected"]==false && tc["attached"]==false{"nfqueue"}else{"mixed"},
             "validity":{"topology":false,"capacity":pressure_reason!="sensor_missing","counters":valid && ready && links,"links":links},
             "pressure":pressure.label(),"pressure_reason":pressure_reason,"loss_epoch":loss,
             "admission":{"open":open && ready,"admitted":nfq["admitted"],"refused":nfq["admission_refused"],
@@ -196,11 +207,11 @@ impl Publisher<'_> {
             .ok_or(io::ErrorKind::InvalidData)?
             .extend(extra.as_object().ok_or(io::ErrorKind::InvalidData)?.clone());
         out["published_ms"] = json!(monotonic_ms()?);
-        let bytes = out.to_string();
-        if bytes.len() > 32768 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        write_stats_atomic(path, &bytes)?;
+        publish_json(self.config, path, STATS_LIMIT, out, |out| {
+            out["omitted"] = json!(self.queues.len());
+            out["nfq"]["workers"] = json!([]);
+            out["queue_progress"] = Value::Null;
+        })?;
         self.seq = seq;
         Ok(())
     }

@@ -198,3 +198,76 @@ fn p1_03_ows_before_colon_tab_after_method_and_dup_content_length() {
     assert!(!req2.windows(5).any(|w| w == b"Leak2"));
     assert!(!req2.windows(5).any(|w| w == b"Leak3"));
 }
+
+#[test]
+fn method_trie_matches_scalar_at_every_prefix_byte_and_split() {
+    use std::collections::BTreeSet;
+    let mut visited = BTreeSet::new();
+    for &m in HTTP_METHODS {
+        let mut state = 0;
+        for i in 0..m.len() {
+            if visited.insert(state) {
+                for b in 0..=255u8 {
+                    let mut prefix = m[..i].to_vec();
+                    prefix.push(if b == b'\t' { b' ' } else { b });
+                    let expected = HTTP_METHODS.iter().find(|s| s.starts_with(&prefix));
+                    let next = METHODS.step(state, b);
+                    match expected {
+                        Some(&s) if s == prefix => {
+                            assert_eq!(next, if s == b"CONNECT " { CONNECT } else { REQUEST })
+                        }
+                        Some(_) => assert!(next < 70),
+                        None => assert_eq!(next, REJECT),
+                    }
+                    if i > 0 || !matches!(b, b'\r' | b'\n') {
+                        assert_eq!(looks_like_http_start(&prefix), expected.is_some());
+                    }
+                }
+            }
+            state = METHODS.step(state, m[i]);
+        }
+        assert_eq!(state, if m == b"CONNECT " { CONNECT } else { REQUEST });
+        for leading in 0..=5 {
+            for &space in b" \t" {
+                let mut req = b"\r\n\r\n\r"[..leading].to_vec();
+                req.extend(&m[..m.len() - 1]);
+                req.push(space);
+                req.extend(b"/ HTTP/1.1\r\nUser-Agent: Test\r\n\r\n");
+                for split in 0..=req.len() {
+                    assert_eq!(
+                        looks_like_http_start(&req[..split]),
+                        leading <= 4 || split < 5
+                    );
+                    let mut dfa = HttpStreamDfa::new();
+                    let mut spans = SmallVec::new();
+                    let mut result = req.clone();
+                    let mut verdict = FlowVerdict::NeedMore;
+                    let (left, right) = result.split_at_mut(split);
+                    for part in [left, right] {
+                        if !part.is_empty() {
+                            verdict = dfa.feed(part, &mut spans);
+                            apply_spans(part, &spans, b"");
+                        }
+                    }
+                    if leading > 4 {
+                        assert_eq!(verdict, FlowVerdict::NotHttp);
+                    } else {
+                        assert_eq!(verdict, FlowVerdict::HttpKeepAlive);
+                        assert!(result.windows(4).any(|w| w == b"FFFF"));
+                        assert_eq!(dfa.state == State::Tunneled, m == b"CONNECT ");
+                        assert_eq!(
+                            dfa.feed(b"!", &mut spans),
+                            if m == b"CONNECT " {
+                                FlowVerdict::NotHttp
+                            } else {
+                                FlowVerdict::HttpKeepAlive
+                            }
+                        );
+                        assert_eq!(dfa.feed(b"!", &mut spans), FlowVerdict::NotHttp);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(visited.len(), 70);
+}

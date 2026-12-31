@@ -380,13 +380,14 @@ fn final_skb_needs_no_padding_but_partial_headers_are_rejected() {
                     hits += 1;
                     (false, None, None)
                 },
-                &stats
+                &stats,
+                &mut false
             ),
             Err(QueueError::Verdict(_))
         ));
         assert_eq!(hits, 1);
         assert!(matches!(
-            socket.dispatch(n - 1, &mut |_, _| unreachable!(), &stats),
+            socket.dispatch(n - 1, &mut |_, _| unreachable!(), &stats, &mut false),
             Err(QueueError::Receive(_))
         ));
         assert_eq!(stats.snapshot()["unknown_tails"], 1);
